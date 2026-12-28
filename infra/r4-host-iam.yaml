@@ -1,0 +1,50 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: R4 host IAM - game host role and instance profile (for #16, #21)
+
+Parameters:
+  BackupBucketName:
+    Type: String
+    Description: R4 backup bucket name, for S3 write permission
+
+Resources:
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: luanti-team3-host-role
+      AssumeRolePolicyDocument:            # 信任政策：誰可以「戴上」這個角色
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com    # 只有 EC2 主機能戴
+            Action: sts:AssumeRole
+      ManagedPolicyArns:                    # AWS 現成政策，直接掛
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore    # #16 登入
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy     # #21 監控
+      Policies:                             # 自訂：只給寫入你的備份桶
+        - PolicyName: s3-backup-write
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::${BackupBucketName}
+                  - !Sub arn:aws:s3:::${BackupBucketName}/*
+
+  HostInstanceProfile:                      # 執行個體設定檔：EC2 真正掛上的「外殼」
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: luanti-team3-host-profile
+      Roles:
+        - !Ref HostRole
+
+Outputs:
+  InstanceProfileName:
+    Description: Give this to R2 for the host template InstanceProfileName
+    Value: !Ref HostInstanceProfile
+  HostRoleName:
+    Value: !Ref HostRole
