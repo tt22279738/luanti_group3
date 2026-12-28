@@ -1,0 +1,215 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: team3 R5 - monitoring (SNS, CloudWatch agent, alarms, dashboard)
+
+# R5 監控範本（T12～T15）。分兩次套用：
+#   第一次：HostId 留空，只建通知主題 team3-alerts，R4、R6 可以先拿去用。
+#   第二次：R2 的主機好了，更新堆疊並填 HostId，才會裝 agent、建告警和儀表板。
+# 本檔不能放 email、帳號 ID 或金鑰。收信的人到 SNS 主控台自己加訂閱。
+
+Parameters:
+  HostId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^i-[0-9a-f]{8,17}$"
+    Description: Instance ID from R2 (output HostId). Leave empty on the first deploy.
+
+Conditions:
+  HasHost: !Not [!Equals [!Ref HostId, ""]]
+
+Resources:
+  # T14 通知主題：所有告警都送到這裡
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: team3-alerts
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R5}
+
+  # 只准本帳號的 CloudWatch、EventBridge、S3 送通知進來
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowAlarmsAndS3
+            Effect: Allow
+            Principal: {Service: [cloudwatch.amazonaws.com, s3.amazonaws.com]}
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition: {StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}}
+          - Sid: AllowEventBridge
+            Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+
+  # 在線人數會先寫進這個 log group，再變成指標。留 7 天就好
+  PlayerMetricLogs:
+    Type: AWS::Logs::LogGroup
+    Condition: HasHost
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /team3/prometheus
+      RetentionInDays: 7
+
+  # T12 用 Systems Manager 自動裝 agent，不用登入主機。
+  # 主機的 IAM 角色要有 AmazonSSMManagedInstanceCore 和 CloudWatchAgentServerPolicy（R4）
+  AgentSetup:
+    Type: AWS::SSM::Association
+    Condition: HasHost
+    DependsOn: PlayerMetricLogs
+    Properties:
+      AssociationName: team3-r5-cloudwatch-agent
+      Name: AWS-RunShellScript
+      Targets:
+        - {Key: InstanceIds, Values: [!Ref HostId]}
+      Parameters:
+        commands:
+          - !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            dnf install -y amazon-cloudwatch-agent
+            D=/opt/aws/amazon-cloudwatch-agent
+            # R2 的主機範本把 Luanti 的在線人數開在 127.0.0.1:30001
+            cat > $D/etc/team3-prometheus.yaml <<'PROM'
+            global:
+              scrape_interval: 1m
+              scrape_timeout: 10s
+            scrape_configs:
+              - job_name: luanti
+                static_configs:
+                  - targets: ["127.0.0.1:30001"]
+            PROM
+            cat > $D/etc/team3-agent.json <<'CONF'
+            {
+              "agent": {"metrics_collection_interval": 60, "region": "${AWS::Region}"},
+              "metrics": {
+                "namespace": "Team3/Luanti",
+                "append_dimensions": {"InstanceId": "${!aws:InstanceId}"},
+                "aggregation_dimensions": [["InstanceId"]],
+                "metrics_collected": {
+                  "mem": {"measurement": ["mem_used_percent"]},
+                  "disk": {"measurement": ["used_percent"], "resources": ["/"]}
+                }
+              },
+              "logs": {
+                "logs_collected": {"files": {"collect_list": [
+                  {"file_path": "/data/luanti/debug.txt", "log_group_name": "/team3/luanti", "log_stream_name": "{instance_id}"}
+                ]}},
+                "metrics_collected": {
+                  "prometheus": {
+                    "log_group_name": "/team3/prometheus",
+                    "prometheus_config_path": "/opt/aws/amazon-cloudwatch-agent/etc/team3-prometheus.yaml",
+                    "emf_processor": {
+                      "metric_namespace": "Team3/Luanti",
+                      "metric_unit": {"minetest_core_player_number": "Count"},
+                      "metric_declaration": [
+                        {"source_labels": ["job"], "label_matcher": "^luanti$", "dimensions": [["job"]],
+                         "metric_selectors": ["^minetest_core_player_number$"]}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+            CONF
+            $D/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:$D/etc/team3-agent.json
+
+  # T14 停機通知（快）：主機一開始停止就寄信
+  StopRule:
+    Type: AWS::Events::Rule
+    Condition: HasHost
+    Properties:
+      Name: team3-luanti-stopping
+      Description: E1 - game host is being stopped
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [EC2 Instance State-change Notification]
+        detail:
+          instance-id: [!Ref HostId]
+          state: [stopping, shutting-down]
+      Targets:
+        - Id: alerts
+          Arn: !Ref AlertsTopic
+          InputTransformer:
+            InputPathsMap: {state: $.detail.state, time: $.time}
+            InputTemplate: '"[E1] Luanti 主機正在停止（狀態 <state>，UTC 時間 <time>）。請通知 R1，由 R2 重新開機。"'
+
+  # T14 停機告警（保險）：狀態檢查失敗，或主機停了沒有資料，都會響
+  DownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasHost
+    Properties:
+      AlarmName: team3-luanti-down
+      AlarmDescription: "E1 停機。R5 通知 R1，R2 重新開機。"
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions: [{Name: InstanceId, Value: !Ref HostId}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # T15 記憶體告警：連續 2 分鐘超過 80%
+  MemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasHost
+    Properties:
+      AlarmName: team3-luanti-mem-high
+      AlarmDescription: "E2 記憶體爆了。R5 通知 R1，R2 找出並停掉壓力程式。"
+      Namespace: Team3/Luanti
+      MetricName: mem_used_percent
+      Dimensions: [{Name: InstanceId, Value: !Ref HostId}]
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # T13 儀表板
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Condition: HasHost
+    Properties:
+      DashboardName: team3-luanti
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type": "metric", "x": 0, "y": 0, "width": 8, "height": 6, "properties": {
+            "title": "現在幾個人在線", "region": "${AWS::Region}", "view": "singleValue", "sparkline": true, "stat": "Maximum", "period": 60,
+            "metrics": [["Team3/Luanti", "minetest_core_player_number", "job", "luanti", {"label": "在線人數"}]]}},
+          {"type": "metric", "x": 8, "y": 0, "width": 8, "height": 6, "properties": {
+            "title": "玩家加入次數（每 5 分鐘）", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+            "metrics": [["Team3/Luanti", "PlayerJoins", {"label": "加入次數"}]]}},
+          {"type": "alarm", "x": 16, "y": 0, "width": 8, "height": 6, "properties": {
+            "title": "告警狀態", "alarms": ["${DownAlarm.Arn}", "${MemoryAlarm.Arn}"]}},
+          {"type": "metric", "x": 0, "y": 6, "width": 8, "height": 6, "properties": {
+            "title": "CPU 使用率 %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+            "yAxis": {"left": {"min": 0, "max": 100}},
+            "metrics": [["AWS/EC2", "CPUUtilization", "InstanceId", "${HostId}", {"label": "CPU"}]]}},
+          {"type": "metric", "x": 8, "y": 6, "width": 8, "height": 6, "properties": {
+            "title": "記憶體使用率 %（超過 80 會告警）", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+            "yAxis": {"left": {"min": 0, "max": 100}},
+            "annotations": {"horizontal": [{"label": "告警線", "value": 80}]},
+            "metrics": [["Team3/Luanti", "mem_used_percent", "InstanceId", "${HostId}", {"label": "記憶體"}]]}},
+          {"type": "metric", "x": 16, "y": 6, "width": 8, "height": 6, "properties": {
+            "title": "硬碟使用率 %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+            "yAxis": {"left": {"min": 0, "max": 100}},
+            "metrics": [["Team3/Luanti", "disk_used_percent", "InstanceId", "${HostId}", {"label": "硬碟"}]]}}
+        ]}
+
+Outputs:
+  AlertsTopicArn:
+    Description: R4 and R6 send their alerts to this topic
+    Value: !Ref AlertsTopic
+    Export: {Name: team3-r5-AlertsTopicArn}
