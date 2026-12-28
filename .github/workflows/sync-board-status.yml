@@ -1,0 +1,53 @@
+name: 看板依標籤移欄
+
+# 卡片貼上狀態標籤時，把看板欄位（issue 的狀態）換成對應的欄位。
+# 對應規則寫在 CLAUDE.md 的「移卡」。「卡住」不移欄，所以不在這裡處理。
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  issues: write
+
+jobs:
+  sync:
+    if: contains(fromJSON('["待辦","進行中","待驗收","完成"]'), github.event.label.name)
+    runs-on: ubuntu-latest
+    steps:
+      - name: 換看板欄位
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: repos/${{ github.repository }}/issues/${{ github.event.issue.number }}
+          LABEL: ${{ github.event.label.name }}
+        run: |
+          set -euo pipefail
+          case "$LABEL" in
+            待辦)   target="Todo" ;;
+            進行中) target="In progress" ;;
+            待驗收) target="In review" ;;
+            完成)   target="Done" ;;
+          esac
+
+          # 重新讀一次卡片，避免用到過時的資料
+          card=$(gh api "$ISSUE")
+          state=$(jq -r '.state' <<<"$card")
+          current=$(jq -r '.status.name // ""' <<<"$card")
+
+          if [ "$state" = "closed" ]; then
+            echo "卡片已關閉，不移欄（避免把它重新打開）"; exit 0
+          fi
+          if ! jq -e --arg l "$LABEL" 'any(.labels[]; .name == $l)' <<<"$card" >/dev/null; then
+            echo "標籤「$LABEL」已經拿掉，不移欄"; exit 0
+          fi
+          if [ "$LABEL" = "待辦" ] && [ "$current" = "Backlog" ]; then
+            echo "卡片在 Backlog，標籤本來就用「待辦」，不移欄"; exit 0
+          fi
+          if [ "$current" = "$target" ]; then
+            echo "已經在 $target"; exit 0
+          fi
+
+          result=$(gh api -X PATCH "$ISSUE" -f status="$target" --jq '.status.name')
+          if [ "$result" != "$target" ]; then
+            echo "::error::移欄失敗：要移到 $target，目前是 $result"; exit 1
+          fi
+          echo "$current → $target"
