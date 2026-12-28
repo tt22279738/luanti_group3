@@ -44,6 +44,14 @@ gh issue create --title "一句話說要做什麼" --body-file card.md --assigne
 | 解開卡住 | 可以繼續 | `gh issue edit 卡號 --remove-label 卡住` |
 | 完成 | 驗收了**別人**的卡 | `gh issue edit 卡號 --remove-label 待驗收 --add-label 完成` 然後 `gh issue close 卡號` |
 
+移卡時，標籤和看板欄位要一起換：
+- 待辦 → Todo
+- 進行中 → In progress
+- 待驗收 → In review
+- 完成 → Done
+- 卡住 → 留在原本的欄位，只加標籤
+- 還沒排到要做的 → Backlog，標籤用「待辦」
+
 移完馬上留言，第一行固定（待辦、進行中、待驗收、卡住、完成，五選一）：
 ```
 [移卡] 待驗收
