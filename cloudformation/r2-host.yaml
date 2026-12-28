@@ -1,0 +1,173 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: team3 R2 - Luanti game host (EC2, EBS, Elastic IP, tags)
+
+# R2 主機範本（T02～T05）。一份檔案建好：主機、加密磁碟、固定 IP、標籤、開機自動上線。
+# 網路與安全群組由 R3 提供，主機的 IAM 角色由 R4 提供，建立堆疊時填進參數。
+# 本檔不能放任何金鑰、帳號 ID 或姓名。
+#
+# 改參數前先注意：
+#   改 AmiId、SubnetId     → 會換成一台新主機，存檔不會跟過去
+#   改 InstanceType、UserData → 主機會停止再啟動，玩家會斷線
+#   改 LuantiVersion       → 主機會重啟，但遊戲版本不會變（User Data 只在第一次開機執行）
+# 更新一律先建「變更集」，看到「取代 = True」就先停下來。
+
+Parameters:
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Amazon Linux 2023 x86_64 AMI ID. Keep the same value on later updates.
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet built by R3
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Game security group built by R3 (UDP 30000 only, no SSH)
+  InstanceProfileName:
+    Type: String
+    MinLength: 1
+    Description: Instance profile name built by R4 (needs AmazonSSMManagedInstanceCore)
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small]
+  VolumeSize:
+    Type: Number
+    Default: 16
+    MinValue: 8
+    MaxValue: 30
+    Description: Root volume size in GiB
+  LuantiVersion:
+    Type: String
+    Default: "5.18.1"
+    AllowedPattern: "[A-Za-z0-9._-]+"
+    Description: linuxserver/luanti image tag. Used on first boot only.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: "From R3 (network)"}
+        Parameters: [SubnetId, SecurityGroupId]
+      - Label: {default: "From R4 (IAM role)"}
+        Parameters: [InstanceProfileName]
+      - Label: {default: "R2 host"}
+        Parameters: [AmiId, InstanceType, VolumeSize, LuantiVersion]
+
+Resources:
+  # T02 固定 IP：停止再啟動後，玩家仍用同一個位址
+  Eip:
+    Type: AWS::EC2::EIP
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Domain: vpc
+      Tags:
+        - {Key: Name, Value: luanti-team3-eip}
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R2}
+
+  # T01、T03、T04、T05 主機。刪掉堆疊時主機會留下來，避免存檔跟著消失
+  Host:
+    Type: AWS::EC2::Instance
+    DependsOn: Eip
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref SecurityGroupId]
+      IamInstanceProfile: !Ref InstanceProfileName
+      DisableApiTermination: true
+      InstanceInitiatedShutdownBehavior: stop
+      MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled}
+      # EBS 也掛上同一組標籤（T05）；R4 的快照政策可以用 Project 標籤找到這顆磁碟
+      PropagateTagsToVolumeOnCreation: true
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: !Ref VolumeSize
+            Encrypted: true
+            DeleteOnTermination: false
+      Tags:
+        - {Key: Name, Value: luanti-team3}
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R2}
+      # 只在第一次開機執行：swap、Docker、minetest_game、Luanti、在線人數指標。
+      # 之後重開機靠 docker 開機自啟和 restart: unless-stopped 自動上線（T04）。
+      # 監控代理程式（R5）和存檔備份（R4）不放在這裡，由他們各自安裝。
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          exec > >(tee /var/log/user-data.log) 2>&1
+
+          # 1. 1 GiB swap, so a memory attack (E2) slows the host before it kills anything
+          if [ ! -f /swapfile ]; then
+            dd if=/dev/zero of=/swapfile bs=1M count=1024
+            chmod 600 /swapfile
+            mkswap /swapfile
+            swapon /swapfile
+            echo '/swapfile none swap sw 0 0' >> /etc/fstab
+          fi
+
+          # 2. Docker and the compose plugin
+          dnf install -y docker
+          systemctl enable --now docker
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -fsSL --retry 5 https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 \
+            -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+          # 3. World folder on EBS, plus minetest_game (not included in the image)
+          mkdir -p /data/luanti/games /opt/luanti
+          if [ ! -d /data/luanti/games/minetest ]; then
+            curl -fsSL --retry 5 https://github.com/luanti-org/minetest_game/archive/refs/heads/master.tar.gz | tar -xz -C /data/luanti/games
+            mv /data/luanti/games/minetest_game-master /data/luanti/games/minetest
+          fi
+          chown -R 1000:1000 /data/luanti
+
+          # 4. Start Luanti
+          cat > /opt/luanti/docker-compose.yml <<'COMPOSE'
+          services:
+            luanti:
+              image: lscr.io/linuxserver/luanti:${LuantiVersion}
+              container_name: luanti
+              environment:
+                - PUID=1000
+                - PGID=1000
+                - TZ=Asia/Taipei
+                - CLI_ARGS=--gameid minetest
+              volumes:
+                - /data/luanti:/config/.minetest
+              ports:
+                - 30000:30000/udp
+                - "127.0.0.1:30001:30001/tcp"
+              restart: unless-stopped
+              oom_score_adj: -500
+          COMPOSE
+          cd /opt/luanti
+          docker compose up -d
+
+          # 5. Player count metric, readable from the host only (for R5)
+          CONF=/data/luanti/main-config/minetest.conf
+          for i in $(seq 1 60); do [ -f "$CONF" ] && break; sleep 5; done
+          if [ -f "$CONF" ] && ! grep -q '^prometheus_listener_address' "$CONF"; then
+            echo 'prometheus_listener_address = 0.0.0.0:30001' >> "$CONF"
+            docker restart luanti
+          fi
+          echo "user-data finished"
+
+  EipAttach:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt Eip.AllocationId
+      InstanceId: !Ref Host
+
+Outputs:
+  HostId:
+    Description: Instance ID (R5 alarms and R7 attack template need it)
+    Value: !Ref Host
+    Export: {Name: team3-r2-HostId}
+  PublicIp:
+    Description: Players connect to this IP, UDP port 30000
+    Value: !Ref Eip
