@@ -1,0 +1,71 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: team3 R1 - monthly cost budget with email alerts
+
+# R1 預算告警範本（T22）。每月預算 5 美元，三種情況寄信：
+#   實際花費到 80%、實際花費到 100%、預測這個月會超過 100%。
+# 本檔不能放 email、帳號 ID 或金鑰。信箱在建立堆疊時填進 AlertEmail。
+#
+# 建好之後：AWS 會寄驗證信，12 小時內要點連結，而且要先登入這個 AWS 帳號。
+#   沒驗證就收不到通知。過期了到 Budgets 主控台按 Resend verification。
+# 注意：預算只會通知，不會自動停掉資源；帳單資料會延遲，不是即時的。
+# 「預測」通知要累積約 5 週的用量資料才會開始作用。
+# 改 AlertEmail 會換成一個新的預算（舊的會刪掉），所以不指定預算名稱，避免撞名。
+
+Parameters:
+  AlertEmail:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    ConstraintDescription: Must be a valid email address
+    Description: Email address that receives budget alerts
+  MonthlyLimitUsd:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Monthly budget in USD
+
+Resources:
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyLimitUsd
+          Unit: USD
+        # 不扣抵用金和退款，看實際用掉多少。
+        # 不然帳號有抵用金時，花費會算成 0，永遠不會通知。
+        CostTypes:
+          IncludeCredit: false
+          IncludeRefund: false
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
+      ResourceTags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R1}
+
+Outputs:
+  BudgetName:
+    Description: Name of the budget shown in the Budgets console
+    Value: !Ref MonthlyBudget
