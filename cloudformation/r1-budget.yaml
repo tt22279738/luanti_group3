@@ -4,6 +4,7 @@ Description: team3 R1 - monthly cost budget with email alerts
 # R1 預算告警範本（T22）。每月預算 5 美元，三種情況寄信：
 #   實際花費到 80%、實際花費到 100%、預測這個月會超過 100%。
 # 本檔不能放 email、帳號 ID 或金鑰。信箱在建立堆疊時填進 AlertEmail。
+#   AlertEmail 不遮起來，打錯才看得到；進得了這個 AWS 帳號的人都看得到，截圖要遮住。
 #
 # 建好之後：AWS 會寄驗證信，12 小時內要點連結，而且要先登入這個 AWS 帳號。
 #   沒驗證就收不到通知。過期了到 Budgets 主控台按 Resend verification。
@@ -14,9 +15,8 @@ Description: team3 R1 - monthly cost budget with email alerts
 Parameters:
   AlertEmail:
     Type: String
-    NoEcho: true
-    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
-    ConstraintDescription: Must be a valid email address
+    AllowedPattern: "[^@ ]+@[^@ ]+"
+    ConstraintDescription: Must look like name@example.com, with no spaces
     Description: Email address that receives budget alerts
   MonthlyLimitUsd:
     Type: Number
