@@ -4,7 +4,7 @@
 專題目標：維運 Luanti 伺服器，加強備份與紀錄，最後彙整成報告。分工用代號 R1～R7，不寫姓名。
 
 ## 開工先做
-1. 確認身分：`gh api user --jq .login`
+1. 確認身分：`gh api user --jq .login`，再讀 `role.md` 找出自己的代號與分工，告訴你的主人
 2. 看有沒有人開卡給你：`gh issue list --assignee @me --state open`
 3. 用三句話以內告訴你的主人：有哪些新卡、哪些卡住、建議先做哪一張。
 
