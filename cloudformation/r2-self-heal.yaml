@@ -1,0 +1,465 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: team3 R2 - self-heal on the game host (container, memory, CPU)
+
+# R2 自動恢復範本（#48）。用 Systems Manager 裝到主機，不用登入，也不會讓主機重新開機。
+# Mode：observe 只記錄、不動手；enforce 正式打開；off 關掉（刪堆疊前要先改成 off，只刪堆疊不會關掉主機上的程式）。
+# 紀錄在主機的 /var/log/team3-heal.log（台灣時間）。
+
+Parameters:
+  HostId:
+    Type: String
+    AllowedPattern: "^i-[0-9a-f]{8,17}$"
+    Description: Instance ID of the game host (output HostId of the R2 host stack)
+  Mode:
+    Type: String
+    Default: observe
+    AllowedValues: [observe, enforce, "off"]
+    Description: observe = log only, enforce = really act, off = turn it off
+  MemPercent:
+    Type: Number
+    Default: 80
+    MinValue: 50
+    MaxValue: 98
+    Description: Act when memory use reaches this percent
+  CpuPercent:
+    Type: Number
+    Default: 85
+    MinValue: 50
+    MaxValue: 100
+    Description: Act when CPU use stays at this percent for about 30 seconds
+  ProtectWords:
+    Type: String
+    Default: backup-world.sh
+    AllowedPattern: "^[A-Za-z0-9_./, -]*$"
+    Description: Script names that must never be stopped, separated by commas (backup-world.sh is the R4 backup, PR #50)
+
+Resources:
+  SelfHeal:
+    Type: AWS::SSM::Association
+    Properties:
+      AssociationName: team3-r2-self-heal
+      Name: AWS-RunShellScript
+      WaitForSuccessTimeoutSeconds: 300
+      Targets:
+        - {Key: InstanceIds, Values: [!Ref HostId]}
+      Parameters:
+        commands:
+          - !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            if [ "${Mode}" = off ]; then
+              if [ -f /etc/systemd/system/team3-heal.service ]; then systemctl disable --now team3-heal; fi
+              if systemctl is-active --quiet team3-heal; then echo "team3-heal is still running"; exit 1; fi
+              echo "team3-heal is off"
+              exit 0
+            fi
+            install -d /opt/team3
+            cat > /opt/team3/heal.py <<'HEAL'
+            #!/usr/bin/python3
+            # team3 R2 self-heal: keep Luanti up, stop programs that flood memory or CPU.
+            # Settings: /etc/team3-heal.conf   Log: /var/log/team3-heal.log
+            # Pause 30 minutes: sudo touch /run/team3-heal.pause   Resume: sudo rm /run/team3-heal.pause
+            import ctypes, datetime, json, os, signal, subprocess, sys, time
+
+            ROOT = os.environ.get("HEAL_ROOT", "")
+            CONF = ROOT + "/etc/team3-heal.conf"
+            LOG = ROOT + "/var/log/team3-heal.log"
+            PAUSE = ROOT + "/run/team3-heal.pause"
+            PAUSE_SECONDS = 1800
+            COMPOSE = ["docker", "compose", "-f", "/opt/luanti/docker-compose.yml", "up", "-d", "--no-deps", "--no-recreate", "luanti"]
+            TAIPEI = datetime.timezone(datetime.timedelta(hours=8))
+            PAGE = os.sysconf("SC_PAGE_SIZE")
+            TICK = os.sysconf("SC_CLK_TCK")
+
+            # Never stopped. Matched on the real program file, not on the name, which anyone can choose.
+            SAFE_DIRS = ("/usr/lib/systemd/", "/opt/aws/amazon-cloudwatch-agent/", "/usr/libexec/docker/")
+            SAFE_FILES = {
+                "/usr/bin/dockerd", "/usr/bin/docker", "/usr/bin/docker-proxy", "/usr/bin/containerd",
+                "/usr/bin/containerd-shim-runc-v2", "/usr/bin/runc", "/usr/bin/amazon-ssm-agent",
+                "/usr/bin/ssm-agent-worker", "/usr/bin/ssm-document-worker", "/usr/bin/ssm-session-worker",
+                "/usr/bin/ssm-session-logger", "/usr/bin/dbus-broker", "/usr/bin/dbus-broker-launch",
+                "/usr/sbin/chronyd", "/usr/sbin/auditd", "/usr/sbin/sshd", "/usr/sbin/agetty",
+                "/usr/sbin/crond", "/usr/sbin/atd", "/usr/sbin/rngd", "/usr/sbin/gssproxy",
+            }
+            SHELLS = {"sh", "bash", "su", "sudo"}
+
+
+            def log(text):
+                line = datetime.datetime.now(TAIPEI).strftime("%Y-%m-%d %H:%M:%S ") + text
+                print(line, flush=True)
+                try:
+                    with open(LOG, "a") as f:
+                        f.write(line + "\n")
+                except OSError:
+                    pass
+
+
+            def settings():
+                s = {"MODE": "observe", "MEM_PERCENT": "80", "CPU_PERCENT": "85", "PROTECT": ""}
+                try:
+                    with open(CONF) as f:
+                        for line in f:
+                            if "=" in line and not line.lstrip().startswith("#"):
+                                k, v = line.strip().split("=", 1)
+                                s[k.strip()] = v.strip()
+                except OSError:
+                    pass
+                return s
+
+
+            def paused():
+                try:
+                    return time.time() - os.stat(PAUSE).st_mtime < PAUSE_SECONDS
+                except OSError:
+                    return False
+
+
+            def run(cmd, timeout=60):
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                    return r.returncode, (r.stdout + r.stderr).strip()
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    return 1, str(e)
+
+
+            def container():
+                """(state, id). state: running, paused, exited, missing, docker-down"""
+                code, out = run(["docker", "inspect", "luanti"], 8)
+                if code == 0:
+                    try:
+                        info = json.loads(out)[0]
+                        return info["State"]["Status"], info["Id"]
+                    except (ValueError, LookupError):
+                        pass
+                if "no such" in out.lower():
+                    return "missing", None
+                return "docker-down", None
+
+
+            def read(path):
+                with open(path, "rb") as f:
+                    return f.read()
+
+
+            def processes():
+                procs = {}
+                for name in os.listdir("/proc"):
+                    if not name.isdigit():
+                        continue
+                    pid = int(name)
+                    base = "/proc/%d/" % pid
+                    try:
+                        stat = read(base + "stat").decode(errors="replace")
+                        comm = stat[stat.index("(") + 1:stat.rindex(")")]
+                        f = stat[stat.rindex(")") + 2:].split()
+                        cmd = read(base + "cmdline").replace(b"\0", b" ").decode(errors="replace").strip()
+                        if not cmd:
+                            continue                       # kernel thread or zombie
+                        swap = 0
+                        for line in read(base + "status").decode(errors="replace").splitlines():
+                            if line.startswith("VmSwap:"):
+                                swap = int(line.split()[1]) * 1024
+                        procs[pid] = {
+                            "pid": pid, "comm": comm, "cmd": cmd, "ppid": int(f[1]), "tty": int(f[4]),
+                            "cpu": int(f[11]) + int(f[12]), "start": f[19],
+                            "mem": int(f[21]) * PAGE + swap,
+                            "exe": os.readlink(base + "exe").replace(" (deleted)", ""),
+                            "cgroup": read(base + "cgroup").decode(errors="replace"),
+                        }
+                    except (OSError, ValueError, IndexError):
+                        continue                           # it ended while we were reading
+                return procs
+
+
+            def safe(p, game_id, protect):
+                if p["pid"] in (1, os.getpid()):
+                    return True
+                if game_id in p["cgroup"] if game_id else other_container(p, None):
+                    return True                            # the Luanti container, or any container if its id is unknown
+                if p["exe"] in SAFE_FILES or p["exe"].startswith(SAFE_DIRS):
+                    return True
+                return any(w in p["cmd"] for w in protect)
+
+
+            def ancestors(p, procs):
+                seen = {p["pid"]}
+                while p["ppid"] in procs and p["ppid"] not in seen:
+                    p = procs[p["ppid"]]
+                    seen.add(p["pid"])
+                    yield p
+
+
+            def is_safe(p, procs, game_id, protect):
+                """Protected itself, started by a protected script, or in the same container as one."""
+                if safe(p, game_id, protect):
+                    return True
+                cid = other_container(p, game_id)
+                if cid and any(cid in q["cgroup"] and w in q["cmd"] for q in procs.values() for w in protect):
+                    return True
+                return any(w in a["cmd"] for a in ancestors(p, procs) for w in protect)
+
+
+            def group_of(p, procs, game_id, protect):
+                """The top program of this family, below any protected program or login shell."""
+                top = p
+                for a in ancestors(p, procs):
+                    if safe(a, game_id, protect) or (a["tty"] and a["comm"] in SHELLS):
+                        break
+                    top = a
+                return top["pid"]
+
+
+            def tree(top, procs):
+                """top and everything started under it."""
+                return [pid for pid, p in procs.items() if pid == top or any(a["pid"] == top for a in ancestors(p, procs))]
+
+
+            def guards(top, procs, game_id, protect):
+                return any(is_safe(procs[pid], procs, game_id, protect) for pid in tree(top, procs))
+
+
+            def families(procs, game_id, protect, value):
+                """[(sum of value, top pid, member pids)] for unprotected programs, biggest first."""
+                out = {}
+                for pid, p in procs.items():
+                    if is_safe(p, procs, game_id, protect):
+                        continue
+                    out.setdefault(group_of(p, procs, game_id, protect), []).append(pid)
+                # Leave a family alone when something protected runs under it, for example a backup it started
+                out = {top: ms for top, ms in out.items() if not guards(top, procs, game_id, protect)}
+                return sorted(((sum(value(procs[m]) for m in ms), top, ms) for top, ms in out.items()), reverse=True)
+
+
+            def game_total(procs, game_id, value):
+                """What the game itself uses, so other programs are not blamed for it."""
+                return sum(value(p) for p in procs.values() if game_id and game_id in p["cgroup"])
+
+
+            def other_container(p, game_id):
+                for part in p["cgroup"].replace("\n", "/").replace("docker-", "/").replace(".scope", "").split("/"):
+                    if len(part) == 64 and part != game_id and all(c in "0123456789abcdef" for c in part):
+                        return part
+                return None
+
+
+            def same(p):
+                try:
+                    stat = read("/proc/%d/stat" % p["pid"]).decode(errors="replace")
+                    return stat[stat.rindex(")") + 2:].split()[19] == p["start"]
+                except (OSError, ValueError, IndexError):
+                    return False
+
+
+            def stop(top, members, procs, why, act, game_id):
+                p = procs[top]
+                what = "pid %d (%d processes) %s" % (top, len(members), p["exe"] or p["comm"])
+                if not act:
+                    log("WOULD STOP %s: %s" % (why, what))
+                    return
+                s, fresh = settings(), processes()         # look again: a backup may have just started
+                words = [w.strip() for w in s["PROTECT"].split(",") if w.strip()]
+                if paused() or s["MODE"] != "enforce" or top not in fresh or fresh[top]["start"] != p["start"] or identity(
+                        fresh[top], game_id) != identity(p, game_id) or guards(top, fresh, game_id, words):
+                    log("SKIP, it ended, changed, is protected now, or the setting changed: " + what)
+                    return
+                procs, members = fresh, tree(top, fresh)   # include anything it started since the last look
+                log("STOP %s: %s" % (why, what))
+                cid = other_container(p, game_id)
+                if cid:
+                    log("  container %s: %s" % (cid[:12], run(["docker", "stop", "-t", "10", cid], 30)[0] == 0))
+                    return
+                # Parent first, so it cannot start new workers
+                order = [top] + [m for m in members if m != top]
+                for sig, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 0.5)):
+                    for m in order:
+                        if same(procs[m]):
+                            try:
+                                os.kill(m, sig)
+                            except OSError:
+                                pass
+                    time.sleep(wait)
+                left = [m for m in order if same(procs[m]) and read_state(m) != "Z"]
+                log("  done" if not left else "  still running: %s" % left)
+
+
+            def read_state(pid):
+                try:
+                    stat = read("/proc/%d/stat" % pid).decode(errors="replace")
+                    return stat[stat.rindex(")") + 2]
+                except (OSError, ValueError):
+                    return "Z"
+
+
+            def mem_used():
+                m = {}
+                for line in read("/proc/meminfo").decode().splitlines():
+                    k, v = line.split(":")
+                    m[k] = int(v.split()[0])
+                return 100.0 * (1 - m["MemAvailable"] / m["MemTotal"])
+
+
+            def now_ticks():
+                return float(read("/proc/uptime").split()[0]) * TICK
+
+
+            def cpu_spent(p, last, since):
+                """CPU ticks used after the last sample. A program we missed last time counts as 0, not its whole life."""
+                old = last.get(p["pid"])
+                if old and old["start"] == p["start"]:
+                    return max(0, p["cpu"] - old["cpu"])
+                return p["cpu"] if float(p["start"]) >= since else 0
+
+
+            def identity(p, game_id):
+                return p["exe"], p["cmd"], other_container(p, game_id)
+
+
+            def targets(procs, game_id, protect, value, floor):
+                """[(kind total, own value, top, members)] of the programs to stop, biggest first.
+                Copies count together: same program file, command line and container. Each kind must use more than floor and more than the game."""
+                fam = families(procs, game_id, protect, value)
+                kind = {top: identity(procs[top], game_id) for _, top, _ in fam}
+                kinds = {}
+                for cost, top, _ in fam:
+                    kinds[kind[top]] = kinds.get(kind[top], 0) + cost
+                limit = max(floor, game_total(procs, game_id, value))
+                out = [(kinds[kind[t]], c, t, m) for c, t, m in fam if kinds[kind[t]] > limit and c > floor * 0.1]
+                return sorted(out, reverse=True)
+
+
+            def cpu_times():
+                v = [int(x) for x in read("/proc/stat").decode().splitlines()[0].split()[1:9]]
+                return sum(v), v[3] + v[4]                 # total, idle
+
+
+            def main():
+                try:
+                    ctypes.CDLL(None).mlockall(7)          # stay in memory even when the host is swapping
+                except (OSError, AttributeError):
+                    pass
+                log("started, mode %s" % settings()["MODE"])
+                game_id = None
+                down = mem_hits = cpu_hits = 0
+                last_procs, last_total, last_idle, last_now, was_paused, told = {}, None, None, 0, False, {}
+                while True:
+                    time.sleep(5)
+                    s = settings()
+                    act = s["MODE"] == "enforce"
+                    protect = [w.strip() for w in s["PROTECT"].split(",") if w.strip()]
+                    if paused() != was_paused:
+                        was_paused = not was_paused
+                        log("paused by /run/team3-heal.pause" if was_paused else "resumed")
+                    if was_paused:
+                        down = mem_hits = cpu_hits = 0
+                        last_total = None
+                        continue
+
+                    # 1. Game container
+                    state, found = container()
+                    game_id = found or game_id             # docker may not answer while the host is overloaded
+                    down = 0 if state == "running" else down + 1
+                    if down >= 2:                          # down for 5 to 10 seconds
+                        if not act:
+                            if time.time() - told.get("game", 0) > 60:
+                                told["game"] = time.time()
+                                log("WOULD START game, state is %s" % state)
+                        else:
+                            down = 0                       # if this fails, try again in 10 seconds
+                            log("START game, state was %s" % state)
+                            if state == "docker-down":
+                                run(["systemctl", "start", "docker"], 90)
+                                state = container()[0]
+                            if state == "paused":
+                                code, out = run(["docker", "unpause", "luanti"])
+                            elif state == "missing":
+                                code, out = run(COMPOSE, 120)
+                            else:
+                                code, out = run(["docker", "start", "luanti"], 60)
+                            log("  done" if code == 0 else "  failed, exit code %s" % code)
+
+                    procs = processes()
+
+                    def report(kind, top):                 # observe mode: one line a minute per program
+                        key = (kind, top)
+                        if not act and time.time() - told.get(key, 0) < 60:
+                            return False
+                        told[key] = time.time()
+                        return True
+
+                    # 2. Memory: over the limit twice in a row, stop the biggest program if it is over 5% of RAM
+                    used = mem_used()
+                    mem_hits = mem_hits + 1 if used >= float(s["MEM_PERCENT"]) else 0
+                    if mem_hits >= 2:
+                        found = targets(procs, game_id, protect, lambda p: p["mem"], os.sysconf("SC_PHYS_PAGES") * PAGE * 0.05)
+                        if found:
+                            if report("mem", found[0][2]) and mem_used() >= float(s["MEM_PERCENT"]):
+                                stop(found[0][2], found[0][3], procs, "memory %.0f%%" % used, act, game_id)
+                        elif time.time() - told.get("mem", 0) > 60:
+                            told["mem"] = time.time()
+                            log("memory %.0f%%, but it is the game or a protected program: nothing stopped" % used)
+                        mem_hits = 1                       # check again in 5 seconds, there may be more
+
+                    # 3. CPU: over the limit for about 30 seconds, stop the programs that use over 15%
+                    total, idle = cpu_times()
+                    now = now_ticks()
+                    if last_total is not None and total > last_total:
+                        busy = 100.0 * (1 - (idle - last_idle) / (total - last_total))
+                        cpu_hits = cpu_hits + 1 if busy >= float(s["CPU_PERCENT"]) else 0
+                        if cpu_hits >= 6:
+                            def pick(before, after, since, ticks):
+                                return targets(after, game_id, protect, lambda p: cpu_spent(p, before, since), ticks * 0.15)
+                            found = pick(last_procs, procs, last_now, total - last_total)
+                            if not found and time.time() - told.get("cpu", 0) > 60:
+                                told["cpu"] = time.time()
+                                log("CPU %.0f%%, but it is the game or a protected program: nothing stopped" % busy)
+                            if found and act:              # measure one more second before stopping anything
+                                before, t0, i0, n0 = processes(), *cpu_times(), now_ticks()
+                                time.sleep(1)
+                                after, (t1, i1) = processes(), cpu_times()
+                                still = {t for _, _, t, _ in pick(before, after, n0, max(1, t1 - t0))}
+                                if 100.0 * (1 - (i1 - i0) / max(1, t1 - t0)) < float(s["CPU_PERCENT"]):
+                                    still = set()
+                                found = [x for x in found if x[2] in still]
+                            for _, _, top, members in found:
+                                if report("cpu", top):
+                                    stop(top, members, procs, "CPU %.0f%%" % busy, act, game_id)
+                                    cpu_hits = 0
+                    last_total, last_idle, last_procs, last_now = total, idle, procs, now
+
+
+            if __name__ == "__main__":
+                try:
+                    main()
+                except KeyboardInterrupt:
+                    sys.exit(0)
+            HEAL
+            cat > /etc/team3-heal.conf <<'CONF'
+            MODE=${Mode}
+            MEM_PERCENT=${MemPercent}
+            CPU_PERCENT=${CpuPercent}
+            PROTECT=${ProtectWords}
+            CONF
+            cat > /etc/systemd/system/team3-heal.service <<'UNIT'
+            [Unit]
+            Description=team3 R2 self-heal
+            After=docker.service
+            StartLimitIntervalSec=0
+
+            [Service]
+            ExecStart=/usr/bin/python3 /opt/team3/heal.py
+            Restart=always
+            RestartSec=3
+            Nice=-10
+            OOMScoreAdjust=-1000
+
+            [Install]
+            WantedBy=multi-user.target
+            UNIT
+            chmod 700 /opt/team3/heal.py
+            chmod 600 /etc/team3-heal.conf
+            systemctl daemon-reload
+            systemctl enable team3-heal
+            systemctl restart team3-heal
+            sleep 3
+            systemctl is-active team3-heal
+            tail -n 3 /var/log/team3-heal.log
