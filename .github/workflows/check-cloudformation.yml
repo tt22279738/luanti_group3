@@ -1,0 +1,36 @@
+# R2：PR 有改到 yaml 時，自動檢查 CloudFormation 範本有沒有寫錯。
+# 只檢查檔案，不連 AWS，不需要任何金鑰。
+name: 檢查 CloudFormation
+
+on:
+  pull_request:
+    paths:
+      - "**.yaml"
+      - "**.yml"
+      - "**.template"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cfn-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - run: pip install cfn-lint==1.64.0
+      - name: 檢查範本
+        # 找出所有開頭有 AWSTemplateFormatVersion 的檔案，放在哪個資料夾都會檢查到。
+        # 有錯誤才算失敗；警告會列出來，但不擋 PR。
+        run: |
+          mapfile -t FILES < <(git grep -lE '^"?AWSTemplateFormatVersion' -- '*.yaml' '*.yml' '*.template')
+          if [ ${#FILES[@]} -eq 0 ]; then echo "沒有 CloudFormation 範本"; exit 0; fi
+          printf '檢查：%s\n' "${FILES[@]}"
+          cfn-lint --regions ap-southeast-2 --non-zero-exit-code error --template "${FILES[@]}"
+          echo "全部通過"
