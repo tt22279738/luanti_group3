@@ -1,0 +1,7 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Broken on purpose, only to test the check (card 12). Do not merge or deploy.
+Resources:
+  Topic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicNameTypo: test
