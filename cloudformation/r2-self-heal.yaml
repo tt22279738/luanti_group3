@@ -4,6 +4,7 @@ Description: team3 R2 - self-heal on the game host (container, memory, CPU)
 # R2 自動恢復範本（#48）。用 Systems Manager 裝到主機，不用登入，也不會讓主機重新開機。
 # Mode：observe 只記錄、不動手；enforce 正式打開；off 關掉（刪堆疊前要先改成 off，只刪堆疊不會關掉主機上的程式）。
 # 紀錄在主機的 /var/log/team3-heal.log（台灣時間）。
+# enforce 真的動手後（停掉程式、重新打開遊戲），會送指標 Team3/Luanti 的 SelfHealActed，由 R5 的告警通知大家。
 
 Parameters:
   HostId:
@@ -27,11 +28,11 @@ Parameters:
     MinValue: 50
     MaxValue: 100
     Description: Act when CPU use stays at this percent for about 30 seconds
-  ProtectWords:
+  ProtectFiles:
     Type: String
-    Default: backup-world.sh
-    AllowedPattern: "^[A-Za-z0-9_./, -]*$"
-    Description: Script names that must never be stopped, separated by commas (backup-world.sh is the R4 backup, PR #50)
+    Default: /opt/backup-world.sh
+    AllowedPattern: "^(/[A-Za-z0-9_./-]+(, ?/[A-Za-z0-9_./-]+)*)?$"
+    Description: Full paths of scripts that must never be stopped, separated by commas (/opt/backup-world.sh is the R4 backup)
 
 Resources:
   SelfHeal:
@@ -59,7 +60,7 @@ Resources:
             # team3 R2 self-heal: keep Luanti up, stop programs that flood memory or CPU.
             # Settings: /etc/team3-heal.conf   Log: /var/log/team3-heal.log
             # Pause 30 minutes: sudo touch /run/team3-heal.pause   Resume: sudo rm /run/team3-heal.pause
-            import ctypes, datetime, json, os, signal, subprocess, sys, time
+            import ctypes, datetime, json, os, signal, subprocess, sys, threading, time
 
             ROOT = os.environ.get("HEAL_ROOT", "")
             CONF = ROOT + "/etc/team3-heal.conf"
@@ -82,6 +83,7 @@ Resources:
                 "/usr/sbin/crond", "/usr/sbin/atd", "/usr/sbin/rngd", "/usr/sbin/gssproxy",
             }
             SHELLS = {"sh", "bash", "su", "sudo"}
+            SCRIPT_RUNNERS = {"/usr/bin/bash", "/usr/bin/sh", "/usr/bin/dash", "/bin/bash", "/bin/sh", "/bin/dash"}
 
 
             def log(text):
@@ -95,7 +97,7 @@ Resources:
 
 
             def settings():
-                s = {"MODE": "observe", "MEM_PERCENT": "80", "CPU_PERCENT": "85", "PROTECT": ""}
+                s = {"MODE": "observe", "MEM_PERCENT": "80", "CPU_PERCENT": "85", "PROTECT": "", "REGION": ""}
                 try:
                     with open(CONF) as f:
                         for line in f:
@@ -120,6 +122,23 @@ Resources:
                     return r.returncode, (r.stdout + r.stderr).strip()
                 except (OSError, subprocess.TimeoutExpired) as e:
                     return 1, str(e)
+
+
+            def notify(last=[0]):
+                """Tell CloudWatch that something was started or stopped. An alarm passes it on to the team."""
+                region = settings()["REGION"]
+                if not region or time.time() - last[0] < 60:
+                    return
+                last[0] = time.time()
+
+                def send():
+                    for _ in range(3):
+                        if run(["aws", "cloudwatch", "put-metric-data", "--region", region, "--namespace", "Team3/Luanti",
+                                "--metric-name", "SelfHealActed", "--value", "1"], 30)[0] == 0:
+                            return
+                        time.sleep(5)
+                    log("  could not send the notice")
+                threading.Thread(target=send, daemon=True).start()
 
 
             def container():
@@ -152,7 +171,8 @@ Resources:
                         stat = read(base + "stat").decode(errors="replace")
                         comm = stat[stat.index("(") + 1:stat.rindex(")")]
                         f = stat[stat.rindex(")") + 2:].split()
-                        cmd = read(base + "cmdline").replace(b"\0", b" ").decode(errors="replace").strip()
+                        argv = read(base + "cmdline").decode(errors="replace").rstrip("\0").split("\0")
+                        cmd = " ".join(argv).strip()
                         if not cmd:
                             continue                       # kernel thread or zombie
                         swap = 0
@@ -160,7 +180,7 @@ Resources:
                             if line.startswith("VmSwap:"):
                                 swap = int(line.split()[1]) * 1024
                         procs[pid] = {
-                            "pid": pid, "comm": comm, "cmd": cmd, "ppid": int(f[1]), "tty": int(f[4]),
+                            "pid": pid, "comm": comm, "cmd": cmd, "argv": argv, "ppid": int(f[1]), "tty": int(f[4]),
                             "cpu": int(f[11]) + int(f[12]), "start": f[19],
                             "mem": int(f[21]) * PAGE + swap,
                             "exe": os.readlink(base + "exe").replace(" (deleted)", ""),
@@ -171,6 +191,28 @@ Resources:
                 return procs
 
 
+            def script_of(p):
+                """The script a shell is running, as a full path. Text after -c does not count, anyone can write that."""
+                if p["exe"] not in SCRIPT_RUNNERS:
+                    return None
+                for a in p["argv"][1:]:
+                    if a.startswith("-"):
+                        if not a.startswith("--") and "c" in a:
+                            return None
+                        continue
+                    try:
+                        return os.path.realpath(os.path.join(os.readlink("/proc/%d/cwd" % p["pid"]), a))
+                    except OSError:
+                        return None
+                return None
+
+
+            def protected(p, protect):
+                """Really runs a protected file on the host. Just having its name in the command line is not enough."""
+                files = {os.path.realpath(f) for f in protect}
+                return bool(files) and not other_container(p, None) and (p["exe"] in files or script_of(p) in files)
+
+
             def safe(p, game_id, protect):
                 if p["pid"] in (1, os.getpid()):
                     return True
@@ -178,7 +220,7 @@ Resources:
                     return True                            # the Luanti container, or any container if its id is unknown
                 if p["exe"] in SAFE_FILES or p["exe"].startswith(SAFE_DIRS):
                     return True
-                return any(w in p["cmd"] for w in protect)
+                return protected(p, protect)
 
 
             def ancestors(p, procs):
@@ -190,13 +232,8 @@ Resources:
 
 
             def is_safe(p, procs, game_id, protect):
-                """Protected itself, started by a protected script, or in the same container as one."""
-                if safe(p, game_id, protect):
-                    return True
-                cid = other_container(p, game_id)
-                if cid and any(cid in q["cgroup"] and w in q["cmd"] for q in procs.values() for w in protect):
-                    return True
-                return any(w in a["cmd"] for a in ancestors(p, procs) for w in protect)
+                """Protected itself, or started by a protected script."""
+                return safe(p, game_id, protect) or any(protected(a, protect) for a in ancestors(p, procs))
 
 
             def group_of(p, procs, game_id, protect):
@@ -267,6 +304,7 @@ Resources:
                 cid = other_container(p, game_id)
                 if cid:
                     log("  container %s: %s" % (cid[:12], run(["docker", "stop", "-t", "10", cid], 30)[0] == 0))
+                    notify()
                     return
                 # Parent first, so it cannot start new workers
                 order = [top] + [m for m in members if m != top]
@@ -280,6 +318,7 @@ Resources:
                     time.sleep(wait)
                 left = [m for m in order if same(procs[m]) and read_state(m) != "Z"]
                 log("  done" if not left else "  still running: %s" % left)
+                notify()
 
 
             def read_state(pid):
@@ -376,6 +415,7 @@ Resources:
                             else:
                                 code, out = run(["docker", "start", "luanti"], 60)
                             log("  done" if code == 0 else "  failed, exit code %s" % code)
+                            notify()
 
                     procs = processes()
 
@@ -437,7 +477,8 @@ Resources:
             MODE=${Mode}
             MEM_PERCENT=${MemPercent}
             CPU_PERCENT=${CpuPercent}
-            PROTECT=${ProtectWords}
+            PROTECT=${ProtectFiles}
+            REGION=${AWS::Region}
             CONF
             cat > /etc/systemd/system/team3-heal.service <<'UNIT'
             [Unit]
