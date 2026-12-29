@@ -71,6 +71,7 @@ Resources:
               "team3-luanti-down": ("主機停機", "主機恢復正常"),
               "team3-luanti-mem-high": ("記憶體超過 65%，或收不到記憶體資料", "記憶體恢復正常"),
               "team3-backup-missing": ("20 分鐘沒有備份成功", "備份告警解除（有新的備份，或主機已關機）"),
+              "team3-self-heal-acted": ("自動恢復動手了", "自動恢復沒有再動手"),
           }
 
           def taipei(text):
