@@ -1,0 +1,137 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: team3 R5 - send team3-alerts to Slack (SNS, Lambda, webhook)
+
+# R5 Slack 告警範本（#40）：SNS team3-alerts → Lambda → Slack #alert。
+# 要先有堆疊 team3-r5-monitoring，才有 team3-alerts 可以訂閱。原本寄到信箱的訂閱不受影響。
+#
+# Webhook 網址等同密碼：只在主控台建堆疊時填進參數，不要寫進檔案、卡片、留言或 log。
+# 之後更新堆疊時，這個參數選「使用現有值」。
+
+Parameters:
+  SlackWebhookUrl:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "^https://hooks\\.slack\\.com/services/[A-Za-z0-9/]+$"
+    ConstraintDescription: Must be a Slack incoming webhook URL.
+    Description: Slack incoming webhook URL (secret, provided by R1). Never commit it.
+
+Resources:
+  # Lambda 自己的 log，留 7 天就好
+  NotifierLogs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/team3-r5-slack
+      RetentionInDays: 7
+
+  # 只能寫自己的 log，沒有其他權限
+  NotifierRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-own-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt NotifierLogs.Arn
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R5}
+
+  Notifier:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: team3-r5-slack
+      Description: Turn team3-alerts messages into one readable line and post it to Slack
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt NotifierRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      LoggingConfig: {LogGroup: !Ref NotifierLogs}
+      Environment:
+        Variables: {WEBHOOK: !Ref SlackWebhookUrl}
+      Code:
+        ZipFile: |
+          import json, os, re, urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          # 用 :名稱: 寫 Slack 表情符號，範本不放 emoji 字元，避免變成亂碼
+          # 告警名稱 → (出事時說什麼, 恢復時說什麼)
+          NAMES = {
+              "team3-luanti-down": ("主機停機", "主機恢復正常"),
+              "team3-luanti-mem-high": ("記憶體超過 80%，或收不到記憶體資料", "記憶體恢復正常"),
+          }
+
+          def taipei(text):
+              try:
+                  t = datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%f%z")
+              except (TypeError, ValueError):
+                  return "時間不明"
+              return t.astimezone(timezone(timedelta(hours=8))).strftime("%m/%d %H:%M")
+
+          def to_text(subject, message):
+              try:
+                  m = json.loads(message)
+              except ValueError:
+                  m = None
+              if isinstance(m, dict) and "AlarmName" in m:
+                  name = m["AlarmName"]
+                  bad, good = NAMES.get(name, (name, name + " 恢復正常"))
+                  when = "（台灣時間 " + taipei(m.get("StateChangeTime")) + "）"
+                  if m.get("NewStateValue") == "OK":
+                      return ":white_check_mark: 恢復：" + good + when
+                  if m.get("NewStateValue") == "ALARM":
+                      return ":rotating_light: 告警：" + bad + when + "\n" + (m.get("AlarmDescription") or "")
+                  return ":grey_question: 資料不足：" + name + when
+              if isinstance(m, dict) and isinstance(m.get("content"), dict):
+                  c = m["content"]
+                  return ":warning: " + str(c.get("title", "通知")) + "\n" + str(c.get("description", ""))
+              return ":information_source: " + (subject or "通知") + "\n" + message[:500]
+
+          def clean(text):
+              # 遮住 AWS 帳號 ID，再跳脫 Slack 的特殊字元
+              text = re.sub(r"(?<!\d)\d{12}(?!\d)", "************", text).strip()
+              return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+          def handler(event, context):
+              for r in event["Records"]:
+                  text = clean(to_text(r["Sns"].get("Subject"), r["Sns"]["Message"]))
+                  try:
+                      req = urllib.request.Request(
+                          os.environ["WEBHOOK"], json.dumps({"text": text}).encode(),
+                          {"Content-Type": "application/json"})
+                      urllib.request.urlopen(req, timeout=5).close()
+                  except Exception as e:
+                      # 不印錯誤內容，避免把 Webhook 網址寫進 log。丟出錯誤，AWS 會自動重試
+                      code = getattr(e, "code", "")
+                      raise RuntimeError(f"Slack post failed: {type(e).__name__} {code}") from None
+                  print("sent")
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R5}
+
+  AllowSns:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Notifier
+      Principal: sns.amazonaws.com
+      SourceArn: !ImportValue team3-r5-AlertsTopicArn
+
+  Subscription:
+    Type: AWS::SNS::Subscription
+    DependsOn: AllowSns
+    Properties:
+      TopicArn: !ImportValue team3-r5-AlertsTopicArn
+      Protocol: lambda
+      Endpoint: !GetAtt Notifier.Arn
