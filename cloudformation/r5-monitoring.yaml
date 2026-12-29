@@ -237,6 +237,25 @@ Resources:
       AlarmActions: [!Ref AlertsTopic]
       OKActions: [!Ref AlertsTopic]
 
+  # #48 自動恢復通知：主機自己停掉程式，或重新打開遊戲時，通知大家去確認
+  # R2 的自動恢復動手後才送 SelfHealActed（PR #60），只記錄的 observe 模式不送。
+  # 不送恢復通知，因為這個告警變回正常不代表問題解決了
+  SelfHealAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasHost
+    Properties:
+      AlarmName: team3-self-heal-acted
+      AlarmDescription: "主機自動停掉了吃資源的程式，或重新打開了遊戲。R5 通知 R1，R2 上主機看 /var/log/team3-heal.log，確認做了什麼。"
+      Namespace: Team3/Luanti
+      MetricName: SelfHealActed
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
   # T13 儀表板
   Dashboard:
     Type: AWS::CloudWatch::Dashboard
@@ -252,7 +271,7 @@ Resources:
             "title": "玩家加入次數（每 5 分鐘）", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
             "metrics": [["Team3/Luanti", "PlayerJoins", {"label": "加入次數"}]]}},
           {"type": "alarm", "x": 16, "y": 0, "width": 8, "height": 6, "properties": {
-            "title": "告警狀態", "alarms": ["${DownAlarm.Arn}", "${MemoryAlarm.Arn}", "${BackupAlarm.Arn}"]}},
+            "title": "告警狀態", "alarms": ["${DownAlarm.Arn}", "${MemoryAlarm.Arn}", "${BackupAlarm.Arn}", "${SelfHealAlarm.Arn}"]}},
           {"type": "metric", "x": 0, "y": 6, "width": 8, "height": 6, "properties": {
             "title": "CPU 使用率 %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
             "yAxis": {"left": {"min": 0, "max": 100}},
