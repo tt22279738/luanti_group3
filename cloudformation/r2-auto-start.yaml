@@ -1,0 +1,63 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: team3 R2 - start the game host again when it is stopped
+
+# R2 主機自動開機範本（#49）。
+# 主機變成「已停止」→ EventBridge 收到事件 → Systems Manager 執行 AWS 內建的 AWS-StartEC2Instance → 主機開機。
+# 遊戲會跟著主機自動上線，不用登入。不需要主機先開著，也不會動到主機裡的東西。
+#
+# Enabled = "true" 時規則會動作，"false" 時不動作。切換只要更新堆疊的這個參數。
+# 打開的時候分不出是誰關的，組員自己關機也會被重新開起來，要關主機請先改成 "false"。
+# 只處理「停止」。主機被終止（刪除）救不回來，要用備份重建。
+#
+# 角色由 R4 建立（#47），這份範本不會建立任何 IAM 角色。
+
+Parameters:
+  HostId:
+    Type: String
+    AllowedPattern: "^i-[0-9a-f]{8,17}$"
+    Description: Instance ID of the game host (output HostId of the R2 host stack)
+  Enabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: true = start the host again when it is stopped, false = do nothing
+  RoleName:
+    Type: String
+    Default: luanti-team3-auto-start-role
+    AllowedPattern: "^[A-Za-z0-9_+=,.@-]{1,64}$"
+    Description: IAM role built by R4 (name only, not the ARN)
+
+Conditions:
+  IsEnabled: !Equals [!Ref Enabled, "true"]
+
+Resources:
+  AutoStartRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: team3-luanti-auto-start
+      Description: E1 - start the game host again when it is stopped
+      State: !If [IsEnabled, ENABLED, DISABLED]
+      # 要等到完全停止才開得起來，所以只看 stopped，不看 stopping
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [EC2 Instance State-change Notification]
+        detail:
+          instance-id: [!Ref HostId]
+          state: [stopped]
+      Targets:
+        - Id: start-host
+          Arn: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}::automation-definition/AWS-StartEC2Instance:$DEFAULT"
+          RoleArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RoleName}"
+          Input: !Sub |
+            {
+              "InstanceId": ["${HostId}"],
+              "AutomationAssumeRole": ["arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RoleName}"]
+            }
+          # 送不出去時最多重試 5 分鐘，太久以後才開機可能會嚇到人
+          RetryPolicy: {MaximumEventAgeInSeconds: 300, MaximumRetryAttempts: 10}
+
+Outputs:
+  RuleName:
+    Value: !Ref AutoStartRule
+  RuleState:
+    Value: !If [IsEnabled, ENABLED, DISABLED]
