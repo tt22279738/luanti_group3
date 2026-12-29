@@ -1,0 +1,14 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: R4 備份 - S3 備份桶（含版本控制），存放 world.tar.gz
+
+Resources:
+  BackupBucket:                      # 邏輯名稱，自己取，範本內部用來指這個桶
+    Type: AWS::S3::Bucket            # 資源種類：一個 S3 桶
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled              # 開版本控制：檔案被覆蓋或刪除都留得住舊版
+
+Outputs:
+  BackupBucketName:
+    Description: 備份桶名稱
+    Value: !Ref BackupBucket         # !Ref 引用上面那個桶，會得到它實際的桶名
