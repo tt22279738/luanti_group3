@@ -46,6 +46,19 @@ Resources:
             Action: sns:Publish
             Resource: !Ref AlertsTopic
 
+  # 伺服器 log。由 R5 建，R6 在上面加篩選器就好，不要用同名再建一次。
+  # 刪掉堆疊時會留下來，事故紀錄才不會不見
+  ServerLogs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: /team3/luanti
+      RetentionInDays: 30
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R5}
+
   # 在線人數會先寫進這個 log group，再變成指標。留 7 天就好
   PlayerMetricLogs:
     Type: AWS::Logs::LogGroup
@@ -61,7 +74,7 @@ Resources:
   AgentSetup:
     Type: AWS::SSM::Association
     Condition: HasHost
-    DependsOn: PlayerMetricLogs
+    DependsOn: [PlayerMetricLogs, ServerLogs]
     Properties:
       AssociationName: team3-r5-cloudwatch-agent
       Name: AWS-RunShellScript
@@ -119,7 +132,8 @@ Resources:
             CONF
             $D/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:$D/etc/team3-agent.json
 
-  # T14 停機通知（快）：主機一開始停止就寄信
+  # T14 停機通知（快）：主機一開始停止就通知。
+  # 內容用 Amazon Q Developer 規定的格式，Slack 才收得到（#37），所以 email 看到的會是 JSON
   StopRule:
     Type: AWS::Events::Rule
     Condition: HasHost
@@ -137,7 +151,15 @@ Resources:
           Arn: !Ref AlertsTopic
           InputTransformer:
             InputPathsMap: {state: $.detail.state, time: $.time}
-            InputTemplate: '"[E1] Luanti 主機正在停止（狀態 <state>，UTC 時間 <time>）。請通知 R1，由 R2 重新開機。"'
+            InputTemplate: |
+              {
+                "version": "1.0",
+                "source": "custom",
+                "content": {
+                  "title": "[E1] Luanti 主機正在停止",
+                  "description": "狀態 <state>，UTC 時間 <time>。如果不是組員自己關機，請通知 R1，由 R2 重新開機。"
+                }
+              }
 
   # T14 停機告警（保險）：狀態檢查失敗，或主機停了沒有資料，都會響
   DownAlarm:
@@ -158,13 +180,14 @@ Resources:
       AlarmActions: [!Ref AlertsTopic]
       OKActions: [!Ref AlertsTopic]
 
-  # T15 記憶體告警：連續 2 分鐘超過 80%
+  # T15 記憶體告警：連續 2 分鐘超過 80%。
+  # 沒有資料也算異常，因為記憶體滿到 agent 停掉時就不會有資料。主機關機時這個告警也會跟著響
   MemoryAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasHost
     Properties:
       AlarmName: team3-luanti-mem-high
-      AlarmDescription: "E2 記憶體爆了。R5 通知 R1，R2 找出並停掉壓力程式。"
+      AlarmDescription: "E2 記憶體超過 80%，或收不到記憶體資料。主機關機時也會響。R5 通知 R1，R2 找出並停掉壓力程式。"
       Namespace: Team3/Luanti
       MetricName: mem_used_percent
       Dimensions: [{Name: InstanceId, Value: !Ref HostId}]
@@ -173,7 +196,7 @@ Resources:
       EvaluationPeriods: 2
       Threshold: 80
       ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: missing
+      TreatMissingData: breaching
       AlarmActions: [!Ref AlertsTopic]
       OKActions: [!Ref AlertsTopic]
 
