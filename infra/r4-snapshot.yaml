@@ -25,7 +25,7 @@ Resources:
         ResourceTypes: [VOLUME]               # 對「磁碟」拍快照
         TargetTags:                           # 鎖定哪顆磁碟
           - Key: Project
-            Value: luanti-team3               # ← R2 說好的標籤
+            Value: luanti-group3               # ← R2 說好的標籤
         Schedules:
           - Name: daily
             CreateRule:
