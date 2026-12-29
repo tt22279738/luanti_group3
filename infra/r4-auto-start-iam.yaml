@@ -1,0 +1,63 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: R4 auto-start IAM role for the game host (for card #47)
+
+# 這張角色不是給 EC2 戴，是給 AWS 的自動化服務（EventBridge + SSM）戴，
+# 讓它們有權「去開那台遊戲主機」。對應 #46（R1 同意停機後自動開機）、#16。
+# 不寫死帳號 ID：主機 ID 用參數帶入，ARN 用 ${AWS::AccountId} 自動代入。
+
+Parameters:
+  HostInstanceId:
+    Type: AWS::EC2::Instance::Id
+    Description: 遊戲主機的執行個體 ID（部署時從下拉選單選，避免把帳號 ID 寫進檔案）
+
+Resources:
+  AutoStartRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: luanti-team3-auto-start-role
+      # 信任政策：誰能戴這張角色 = EventBridge 和 SSM
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - events.amazonaws.com
+                - ssm.amazonaws.com
+            Action: sts:AssumeRole
+      # 權限政策：角色能做什麼（四條，全部最小權限）
+      Policies:
+        - PolicyName: auto-start-host
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # 1. 只能「開」那一台主機（鎖定到該主機的 ARN）
+              - Sid: StartOnlyThisHost
+                Effect: Allow
+                Action: ec2:StartInstances
+                Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${HostInstanceId}
+              # 2. 只能查狀態（AWS 規定 Describe 類無法鎖單台，只能用 *）
+              - Sid: DescribeInstances
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeInstanceStatus
+                Resource: '*'
+              # 3. 只能跑 AWS 內建的 AWS-StartEC2Instance 自動化（格式照 AWS 受管政策）
+              - Sid: RunStartEc2AutomationOnly
+                Effect: Allow
+                Action: ssm:StartAutomationExecution
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:*:automation-definition/AWS-StartEC2Instance:*
+              # 4. 只能把「自己這張角色」交給 ssm 用（iam:PassRole 鎖到自己 + 限 ssm）
+              - Sid: PassSelfToSsmOnly
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/luanti-team3-auto-start-role
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ssm.amazonaws.com
+
+Outputs:
+  AutoStartRoleName:
+    Description: 把這個名稱貼到卡片留言（不要貼 ARN，ARN 裡有帳號 ID）
+    Value: !Ref AutoStartRole
