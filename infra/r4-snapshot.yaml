@@ -1,0 +1,35 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: R4 snapshot - EBS snapshot lifecycle (DLM) for host volume (for #3)
+
+Resources:
+  DLMRole:                                   # ① 給 DLM 服務戴的角色
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: luanti-team3-dlm-role
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: dlm.amazonaws.com      # 只有 DLM 服務能戴（#16 是 ec2，這裡是 dlm）
+            Action: sts:AssumeRole
+      ManagedPolicyArns:                      # AWS 現成的 DLM 權限，掛上就好
+        - arn:aws:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole
+
+  HostSnapshotPolicy:                        # ② 快照排程政策
+    Type: AWS::DLM::LifecyclePolicy
+    Properties:
+      Description: luanti-team3 host snapshots
+      State: ENABLED
+      ExecutionRoleArn: !GetAtt DLMRole.Arn   # 用上面那個角色來執行（!GetAtt 取角色的 Arn）
+      PolicyDetails:
+        ResourceTypes: [VOLUME]               # 對「磁碟」拍快照
+        TargetTags:                           # 鎖定哪顆磁碟
+          - Key: Project
+            Value: luanti-team3               # ← R2 說好的標籤
+        Schedules:
+          - Name: daily
+            CreateRule:
+              Interval: 1                     # 每 12 小時拍一次
+              IntervalUnit: HOURS
+            RetainRule:
+              Count: 6                         # 保留最近 4 份，舊的自動刪
