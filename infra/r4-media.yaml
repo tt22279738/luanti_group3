@@ -1,0 +1,11 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: R4 media - S3 bucket for texture packs (for #2)
+
+Resources:
+  MediaBucket:                 # 材質包桶（邏輯名稱）
+    Type: AWS::S3::Bucket      # 種類：一個 S3 桶（不加 Properties = 用預設，最單純）
+
+Outputs:
+  MediaBucketName:
+    Description: Media bucket name
+    Value: !Ref MediaBucket    # 印出自動產生的桶名
