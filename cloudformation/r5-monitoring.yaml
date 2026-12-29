@@ -180,21 +180,21 @@ Resources:
       AlarmActions: [!Ref AlertsTopic]
       OKActions: [!Ref AlertsTopic]
 
-  # T15 記憶體告警：連續 2 分鐘超過 80%。
+  # T15 記憶體告警：連續 2 分鐘超過 65%。
   # 沒有資料也算異常，因為記憶體滿到 agent 停掉時就不會有資料。主機關機時這個告警也會跟著響
   MemoryAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasHost
     Properties:
       AlarmName: team3-luanti-mem-high
-      AlarmDescription: "E2 記憶體超過 80%，或收不到記憶體資料。主機關機時也會響。R5 通知 R1，R2 找出並停掉壓力程式。"
+      AlarmDescription: "E2 記憶體超過 65%，或收不到記憶體資料。主機關機時也會響。R5 通知 R1，R2 找出並停掉壓力程式。"
       Namespace: Team3/Luanti
       MetricName: mem_used_percent
       Dimensions: [{Name: InstanceId, Value: !Ref HostId}]
       Statistic: Average
       Period: 60
       EvaluationPeriods: 2
-      Threshold: 80
+      Threshold: 65
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: breaching
       AlarmActions: [!Ref AlertsTopic]
@@ -221,9 +221,9 @@ Resources:
             "yAxis": {"left": {"min": 0, "max": 100}},
             "metrics": [["AWS/EC2", "CPUUtilization", "InstanceId", "${HostId}", {"label": "CPU"}]]}},
           {"type": "metric", "x": 8, "y": 6, "width": 8, "height": 6, "properties": {
-            "title": "記憶體使用率 %（超過 80 會告警）", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+            "title": "記憶體使用率 %（超過 65 會告警）", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
             "yAxis": {"left": {"min": 0, "max": 100}},
-            "annotations": {"horizontal": [{"label": "告警線", "value": 80}]},
+            "annotations": {"horizontal": [{"label": "告警線", "value": 65}]},
             "metrics": [["Team3/Luanti", "mem_used_percent", "InstanceId", "${HostId}", {"label": "記憶體"}]]}},
           {"type": "metric", "x": 16, "y": 6, "width": 8, "height": 6, "properties": {
             "title": "硬碟使用率 %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,

@@ -69,7 +69,7 @@ Resources:
           # 告警名稱 → (出事時說什麼, 恢復時說什麼)
           NAMES = {
               "team3-luanti-down": ("主機停機", "主機恢復正常"),
-              "team3-luanti-mem-high": ("記憶體超過 80%，或收不到記憶體資料", "記憶體恢復正常"),
+              "team3-luanti-mem-high": ("記憶體超過 65%，或收不到記憶體資料", "記憶體恢復正常"),
           }
 
           def taipei(text):
