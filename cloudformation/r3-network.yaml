@@ -1,0 +1,93 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: team3 R3 - game security group and VPC Flow Logs
+
+# R3 網路範本（T06、T20）。包含：安全群組、Flow Logs、日誌群組、寫日誌用的 IAM 角色。
+# 現有的資源是用指令建的，不是用這份範本。這份給重建環境時使用，還沒有實際建立過堆疊。
+#
+# 建立前先注意：
+#   名稱和現有資源相同，現有的還在時，建立堆疊會因為同名而失敗。
+#   重建後安全群組的 ID 會變，要把新的 ID 給 R2，填進 r2-host.yaml 的 SecurityGroupId。
+#   角色有指定名稱，建立時要加 CAPABILITY_NAMED_IAM。
+# T21 的封鎖規則是事故時才臨時加的，不放在這裡，步驟見 docs/r3-network.md。
+# 本檔不能放任何金鑰、帳號 ID、玩家 IP 或姓名。
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC of the game host
+
+Resources:
+  # T06 只開遊戲埠 UDP 30000，不開 SSH；管理主機用 Session Manager。
+  # 沒有寫傳出規則，AWS 會用預設值：全部放行。
+  GameSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: luanti-game-sg
+      GroupDescription: Luanti game server UDP 30000 only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: udp, FromPort: 30000, ToPort: 30000, CidrIp: 0.0.0.0/0}
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R3}
+
+  # T20 Flow Logs 的日誌群組，保留 7 天
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /team3/vpc-flow-logs
+      RetentionInDays: 7
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R3}
+
+  # Flow Logs 用這個角色把紀錄寫進 CloudWatch Logs
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: luanti-flowlogs-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: vpc-flow-logs.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: "*"
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R3}
+
+  # 整個 VPC 的流量，放行和拒絕都記，每 60 秒彙整一次
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref VpcId
+      TrafficType: ALL
+      MaxAggregationInterval: 60
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R3}
+
+Outputs:
+  SecurityGroupId:
+    Description: Game security group ID (R2 host template needs it)
+    Value: !Ref GameSecurityGroup
+    Export: {Name: team3-r3-SecurityGroupId}
+  FlowLogGroupName:
+    Description: Log group with VPC Flow Logs
+    Value: !Ref FlowLogGroup
