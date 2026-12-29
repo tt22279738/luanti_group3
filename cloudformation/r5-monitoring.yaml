@@ -200,6 +200,43 @@ Resources:
       AlarmActions: [!Ref AlertsTopic]
       OKActions: [!Ref AlertsTopic]
 
+  # #36 備份中斷告警：主機開著，卻連續 20 分鐘沒有備份成功
+  # R4 的備份腳本每 10 分鐘跑一次，上傳成功才送 BackupSuccess。
+  # up 是每 10 分鐘收到幾筆記憶體資料（開著約 10 筆），用 5 筆判斷主機有沒有開著。
+  # 主機關著或剛開機時算正常，關機由 team3-luanti-down 通知
+  BackupAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasHost
+    Properties:
+      AlarmName: team3-backup-missing
+      AlarmDescription: "主機開著，但 20 分鐘沒有備份成功。R5 通知 R4，R4 上主機檢查備份排程。"
+      Metrics:
+        - Id: missing
+          Label: backup missing
+          Expression: IF(FILL(up,0) >= 5 AND FILL(ok,0) < 1, 1, 0)
+          ReturnData: true
+        - Id: up
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: Team3/Luanti
+              MetricName: mem_used_percent
+              Dimensions: [{Name: InstanceId, Value: !Ref HostId}]
+            Period: 600
+            Stat: SampleCount
+        - Id: ok
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: Team3/Luanti, MetricName: BackupSuccess}
+            Period: 600
+            Stat: Sum
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
   # T13 儀表板
   Dashboard:
     Type: AWS::CloudWatch::Dashboard
@@ -215,7 +252,7 @@ Resources:
             "title": "玩家加入次數（每 5 分鐘）", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
             "metrics": [["Team3/Luanti", "PlayerJoins", {"label": "加入次數"}]]}},
           {"type": "alarm", "x": 16, "y": 0, "width": 8, "height": 6, "properties": {
-            "title": "告警狀態", "alarms": ["${DownAlarm.Arn}", "${MemoryAlarm.Arn}"]}},
+            "title": "告警狀態", "alarms": ["${DownAlarm.Arn}", "${MemoryAlarm.Arn}", "${BackupAlarm.Arn}"]}},
           {"type": "metric", "x": 0, "y": 6, "width": 8, "height": 6, "properties": {
             "title": "CPU 使用率 %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
             "yAxis": {"left": {"min": 0, "max": 100}},
