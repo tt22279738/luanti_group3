@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: team3 R6 - tell team3-alerts who did it (EventBridge, Lambda, SNS)
 
 # R6「誰做的」通知範本（#71）：CloudTrail → EventBridge → Lambda → SNS team3-alerts → Slack 和信箱。
-# 自己組以外的人關主機、對主機下指令、改防火牆、刪備份時，送一句中文：誰、幾點（台灣時間）、做了什麼。
+# 自己組以外的人關主機、對主機下指令、改防火牆、刪備份時，送一則中文通知：誰、幾點（台灣時間）、做了什麼。
 #
 # 要先有：
 #   - 堆疊 team3-r5-monitoring（提供 team3-alerts）
@@ -56,7 +56,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: team3-r6-who
-      Description: Turn a CloudTrail event into one Chinese sentence and send it to team3-alerts
+      Description: Turn a CloudTrail event into one clear Chinese message and send it to team3-alerts
       Runtime: python3.13
       Handler: index.handler
       Role: !GetAtt WhoRole.Arn
@@ -69,7 +69,7 @@ Resources:
           NOTIFY_OWN: !Ref NotifyOwnTeam
       Code:
         ZipFile: |
-          import json, os, time
+          import os, time
           from datetime import datetime, timedelta, timezone
           import boto3
 
@@ -102,13 +102,18 @@ Resources:
               t = p.get("documentName") or p.get("groupId") or p.get("key") or ""
               return "（" + t.split("document/")[-1] + "）" if t else ""
 
-          def sentence(d):
+          def write(d, ours):
+              # 和 team3-r5-writer 同一種格式：標題寫誰要做什麼，內文四行（#76）
               t = datetime.strptime(d["eventTime"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
               when = t.astimezone(timezone(timedelta(hours=8))).strftime("%m/%d %H:%M:%S")
-              did = DID.get(d["eventName"], d["eventName"]) + target(d)
+              did = DID.get(d["eventName"], d["eventName"])
               if d.get("errorCode"):
-                  did = "嘗試操作但失敗：" + did
-              return f"【誰做的】{who(d['userIdentity'])} 在台灣時間 {when} {did}。請 R5 通知 R1。"
+                  did = "想" + did.replace("了", "", 1) + "，但沒有成功"
+              title = ("【測試】組員" if ours else "【R6 確認】不是組員的人") + did
+              return title, (f"時間：{when}（台灣時間）\n"
+                  f"發生什麼：{who(d['userIdentity'])} {did}{target(d)}。\n"
+                  "要做什麼：R6 查這個人還做了什麼。R5 通知 R1。\n"
+                  "完成：知道是誰、做了哪些事，R1 已收到通知。")
 
           def handler(event, context):
               d = event["detail"]
@@ -124,9 +129,8 @@ Resources:
               if many and time.time() - recent.get(key, 0) < 300:
                   print("skip repeated delete")
                   return
-              boto3.client("sns").publish(
-                  TopicArn=os.environ["TOPIC"], Subject="team3 who did it",
-                  Message=json.dumps(sentence(d), ensure_ascii=False))
+              title, body = write(d, ours)
+              boto3.client("sns").publish(TopicArn=os.environ["TOPIC"], Subject=title[:99], Message=body)
               if many:
                   recent[key] = time.time()
               print("sent", d["eventName"])
