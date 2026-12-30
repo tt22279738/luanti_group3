@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: team3 R5 - monitoring (SNS, CloudWatch agent, alarms, dashboard)
 
 # R5 監控範本（T12～T15）。分兩次套用：
-#   第一次：HostId 留空，只建通知主題 team3-alerts，R4、R6 可以先拿去用。
+#   第一次：HostId 留空，只建通知主題和改寫程式，R4、R6 可以先拿去用。
 #   第二次：R2 的主機好了，更新堆疊並填 HostId，才會裝 agent、建告警和儀表板。
 # 本檔不能放 email、帳號 ID 或金鑰。收信的人到 SNS 主控台自己加訂閱。
 
@@ -45,6 +45,181 @@ Resources:
             Principal: {Service: events.amazonaws.com}
             Action: sns:Publish
             Resource: !Ref AlertsTopic
+
+  # #76 告警先送到這裡，改寫成中文後再送到 team3-alerts。這個主題沒有人訂閱信箱
+  RawTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: team3-alarms-raw
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R5}
+
+  RawTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref RawTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowAlarms
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: sns:Publish
+            Resource: !Ref RawTopic
+            Condition: {StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}}
+          - Sid: AllowEventBridge
+            Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: sns:Publish
+            Resource: !Ref RawTopic
+
+  # 改寫程式自己的 log，留 7 天就好
+  WriterLogs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/team3-r5-writer
+      RetentionInDays: 7
+
+  # 只能寫自己的 log、送訊息到 team3-alerts，沒有其他權限
+  WriterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-own-logs-and-publish
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt WriterLogs.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertsTopic
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R5}
+
+  # 把告警改寫成「標題寫誰要做什麼，內文四行」，信箱和 Slack 收到同一份。
+  # 一則只講一件事：恢復的通知不寫處理步驟。步驟和指令在 docs/r5-alert-guide.md
+  Writer:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: team3-r5-writer
+      Description: Rewrite alarms into one clear Chinese message for email and Slack
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt WriterRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      LoggingConfig: {LogGroup: !Ref WriterLogs}
+      Environment:
+        Variables: {TOPIC: !Ref AlertsTopic}
+      Code:
+        ZipFile: |
+          import json, os, re
+          from datetime import datetime, timedelta, timezone
+          import boto3
+
+          GUIDE = "https://github.com/tt22279738/luanti_group3/blob/main/docs/r5-alert-guide.md"
+          # 名稱 → (標題, 發生什麼, 要做什麼, 做到什麼算完成)
+          BAD = {
+              "stopping": ("【R2 確認】遊戲主機正在關機", "主機開始關機，玩家會斷線。",
+                  "不是組員關的，等 1 分鐘，沒收到「主機已開機」，R2 就手動開機。R5 通知 R1。",
+                  "主機開著，遊戲連得上。"),
+              "team3-luanti-down": ("【R2 處理】主機開著，但檢查失敗", "主機開著，但連續 2 分鐘檢查失敗，遊戲可能連不上。",
+                  "R2 到 AWS 的 EC2，把主機重新開機。",
+                  "狀態檢查 3/3 通過，遊戲連得上。"),
+              "team3-luanti-mem-high": ("【R2 處理】主機記憶體超過 65%", "記憶體連續 2 分鐘超過 65%，遊戲可能變慢或中斷。",
+                  "R2 登入主機，找出最吃記憶體的程式。確認不是遊戲，再停掉它。",
+                  "壓力程式已停掉，記憶體降回 65% 以下，遊戲沒有中斷。"),
+              "team3-backup-missing": ("【R4 處理】主機已 20 分鐘沒有備份成功", "主機開著，但連續兩次備份沒有成功。",
+                  "R4 登入主機，手動跑一次備份，看錯誤訊息找原因。", "備份桶裡有新的備份檔，並收到恢復通知。"),
+              "team3-self-heal-acted": ("【R2 確認】主機自動處理了一個問題", "主機自動停掉吃資源的程式，或重新打開了遊戲。",
+                  "R2 登入主機看紀錄，確認停掉的不是正常程式。", "知道它做了什麼，遊戲連得上。"),
+              # R6 的告警，R6 把送出位置改成 team3-alarms-raw 後才會用到
+              "team3-sg-changed": ("【R3 處理】防火牆規則被改了", "有人新增、移除或修改安全群組的規則，不一定是遊戲用的那個。",
+                  "R3 先查 luanti-game-sg，還是只有 UDP 30000 就不用還原，不是就改回來。R6 查是誰改的。",
+                  "luanti-game-sg 只有 UDP 30000，遊戲連得上。"),
+          }
+          GOOD = {
+              "running": ("【已恢復】遊戲主機已開機", "主機已開機，約 1 分鐘後可以連進遊戲。"),
+              "team3-luanti-down": ("【已恢復】遊戲主機檢查正常", "主機檢查已恢復正常。"),
+              "team3-luanti-mem-high": ("【已恢復】主機記憶體降回 65% 以下", "記憶體已降回 65% 以下。"),
+              "team3-backup-missing": ("【已恢復】備份告警解除", "已有新的備份，或主機已關機。"),
+          }
+
+          def taipei(text):
+              try:
+                  t = datetime.fromisoformat(text)
+              except (TypeError, ValueError):
+                  return "不明"
+              return t.astimezone(timezone(timedelta(hours=8))).strftime("%m/%d %H:%M") + "（台灣時間）"
+
+          def write(m):
+              if m.get("detail-type") == "EC2 Instance State-change Notification":
+                  up = m["detail"]["state"] == "running"
+                  name, state, when = "running" if up else "stopping", "OK" if up else "ALARM", taipei(m.get("time"))
+              else:
+                  name, state, when = m["AlarmName"], m["NewStateValue"], taipei(m.get("StateChangeTime"))
+              if state == "OK":
+                  title, what = GOOD.get(name, ("【已恢復】" + name, "告警已恢復正常。"))
+                  return title, f"時間：{when}\n{what}"
+              if state != "ALARM" or name not in BAD:
+                  return "【R5 確認】" + name, f"時間：{when}\n狀態：{state}\n{m.get('AlarmDescription') or ''}"
+              title, what, todo, done = BAD[name]
+              used = re.findall(r"([\d.]+) \(", m.get("NewStateReason") or "")
+              if name == "team3-luanti-mem-high" and used:
+                  title = f"【R2 處理】主機記憶體用到 {max(map(float, used)):.0f}%，超過 65%"
+              return title, f"時間：{when}\n發生什麼：{what}\n要做什麼：{todo}\n完成：{done}\n步驟和指令：{GUIDE}"
+
+          def handler(event, context):
+              for r in event["Records"]:
+                  raw = r["Sns"]["Message"]
+                  try:
+                      title, body = write(json.loads(raw))
+                  except Exception as e:
+                      # 看不懂的內容就送原文，不要讓通知不見
+                      print("cannot rewrite:", type(e).__name__)
+                      title, body = "【R5 確認】收到一則無法改寫的通知", raw[:3000]
+                  boto3.client("sns").publish(TopicArn=os.environ["TOPIC"], Subject=title[:99], Message=body)
+                  print("sent")
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R5}
+
+  # 改寫程式連續失敗時，把 AWS 原文直接送到 team3-alerts，通知才不會不見
+  WriterFallback:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref Writer
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      DestinationConfig: {OnFailure: {Destination: !Ref AlertsTopic}}
+
+  AllowRawTopic:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Writer
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref RawTopic
+
+  WriterSubscription:
+    Type: AWS::SNS::Subscription
+    DependsOn: [AllowRawTopic, WriterFallback]
+    Properties:
+      TopicArn: !Ref RawTopic
+      Protocol: lambda
+      Endpoint: !GetAtt Writer.Arn
 
   # 伺服器 log。由 R5 建，R6 在上面加篩選器就好，不要用同名再建一次。
   # 刪掉堆疊時會留下來，事故紀錄才不會不見
@@ -132,34 +307,31 @@ Resources:
             CONF
             $D/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:$D/etc/team3-agent.json
 
-  # T14 停機通知（快）：主機一開始停止就通知。
-  # 內容是一句中文，信箱和 Slack 都看得懂（#59）。外面那對雙引號是 EventBridge 規定要有的
+  # T14 關機和開機通知：關機一則、開機一則。文字由 Writer 改寫
   StopRule:
     Type: AWS::Events::Rule
     Condition: HasHost
+    DependsOn: [WriterSubscription, RawTopicPolicy]
     Properties:
       Name: team3-luanti-stopping
-      Description: E1 - game host is being stopped
+      Description: E1 - game host is being stopped, or is running again
       EventPattern:
         source: [aws.ec2]
         detail-type: [EC2 Instance State-change Notification]
         detail:
           instance-id: [!Ref HostId]
-          state: [stopping, shutting-down]
+          state: [stopping, shutting-down, running]
       Targets:
-        - Id: alerts
-          Arn: !Ref AlertsTopic
-          InputTransformer:
-            InputPathsMap: {state: $.detail.state, time: $.time}
-            InputTemplate: '"[E1] Luanti 主機正在停止。狀態 <state>，UTC 時間 <time>，加 8 小時就是台灣時間。如果不是組員自己關機，請通知 R1，由 R2 重新開機。"'
+        - {Id: alerts, Arn: !Ref RawTopic}
 
-  # T14 停機告警（保險）：狀態檢查失敗，或主機停了沒有資料，都會響
+  # T14 停機告警：主機開著，但狀態檢查失敗才響。關機由 team3-luanti-stopping 通知，不重複發
   DownAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasHost
+    DependsOn: [WriterSubscription, RawTopicPolicy]
     Properties:
       AlarmName: team3-luanti-down
-      AlarmDescription: "E1 停機。R5 通知 R1，R2 重新開機。"
+      AlarmDescription: "主機開著，但狀態檢查失敗。R2 處理。"
       Namespace: AWS/EC2
       MetricName: StatusCheckFailed
       Dimensions: [{Name: InstanceId, Value: !Ref HostId}]
@@ -168,18 +340,20 @@ Resources:
       EvaluationPeriods: 2
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: breaching
-      AlarmActions: [!Ref AlertsTopic]
-      OKActions: [!Ref AlertsTopic]
+      TreatMissingData: ignore
+      AlarmActions: [!Ref RawTopic]
+      OKActions: [!Ref RawTopic]
 
   # T15 記憶體告警：連續 2 分鐘超過 65%。
-  # 沒有資料也算異常，因為記憶體滿到 agent 停掉時就不會有資料。主機關機時這個告警也會跟著響
+  # 沒有資料時維持原本的狀態（ignore），所以關機和開機都不會通知，關機由 team3-luanti-stopping 通知。
+  # 代價：主機開著但 agent 壞掉時不會通知，要看儀表板才知道
   MemoryAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasHost
+    DependsOn: [WriterSubscription, RawTopicPolicy]
     Properties:
       AlarmName: team3-luanti-mem-high
-      AlarmDescription: "E2 記憶體超過 65%，或收不到記憶體資料。主機關機時也會響。R5 通知 R1，R2 找出並停掉壓力程式。"
+      AlarmDescription: "主機記憶體連續 2 分鐘超過 65%。R2 處理。"
       Namespace: Team3/Luanti
       MetricName: mem_used_percent
       Dimensions: [{Name: InstanceId, Value: !Ref HostId}]
@@ -188,9 +362,9 @@ Resources:
       EvaluationPeriods: 2
       Threshold: 65
       ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: breaching
-      AlarmActions: [!Ref AlertsTopic]
-      OKActions: [!Ref AlertsTopic]
+      TreatMissingData: ignore
+      AlarmActions: [!Ref RawTopic]
+      OKActions: [!Ref RawTopic]
 
   # #36 備份中斷告警：主機開著，卻連續 20 分鐘沒有備份成功
   # R4 的備份腳本每 10 分鐘跑一次，上傳成功才送 BackupSuccess。
@@ -199,9 +373,10 @@ Resources:
   BackupAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasHost
+    DependsOn: [WriterSubscription, RawTopicPolicy]
     Properties:
       AlarmName: team3-backup-missing
-      AlarmDescription: "主機開著，但 20 分鐘沒有備份成功。R5 通知 R4，R4 上主機檢查備份排程。"
+      AlarmDescription: "主機開著，但 20 分鐘沒有備份成功。R4 處理。"
       Metrics:
         - Id: missing
           Label: backup missing
@@ -226,8 +401,8 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlertsTopic]
-      OKActions: [!Ref AlertsTopic]
+      AlarmActions: [!Ref RawTopic]
+      OKActions: [!Ref RawTopic]
 
   # #48 自動恢復通知：主機自己停掉程式，或重新打開遊戲時，通知大家去確認
   # R2 的自動恢復動手後才送 SelfHealActed（PR #60），只記錄的 observe 模式不送。
@@ -235,9 +410,10 @@ Resources:
   SelfHealAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasHost
+    DependsOn: [WriterSubscription, RawTopicPolicy]
     Properties:
       AlarmName: team3-self-heal-acted
-      AlarmDescription: "主機自動停掉了吃資源的程式，或重新打開了遊戲。R5 通知 R1，R2 上主機看 /var/log/team3-heal.log，確認做了什麼。"
+      AlarmDescription: "主機自動停掉吃資源的程式，或重新打開了遊戲。R2 確認。"
       Namespace: Team3/Luanti
       MetricName: SelfHealActed
       Statistic: Sum
@@ -246,7 +422,7 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlertsTopic]
+      AlarmActions: [!Ref RawTopic]
 
   # T13 儀表板
   Dashboard:
@@ -284,3 +460,7 @@ Outputs:
     Description: R4 and R6 send their alerts to this topic
     Value: !Ref AlertsTopic
     Export: {Name: team3-r5-AlertsTopicArn}
+  RawAlarmsTopicArn:
+    Description: Send CloudWatch alarms here to get the clear Chinese message (R6 may use it)
+    Value: !Ref RawTopic
+    Export: {Name: team3-r5-RawAlarmsTopicArn}
