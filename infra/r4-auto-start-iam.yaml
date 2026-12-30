@@ -47,7 +47,11 @@ Resources:
               - Sid: RunStartEc2AutomationOnly
                 Effect: Allow
                 Action: ssm:StartAutomationExecution
-                Resource: !Sub arn:aws:ssm:${AWS::Region}:*:automation-definition/AWS-StartEC2Instance:*
+                # AWS 實際檢查的是 document，跑起來的紀錄是 automation-execution，三種都要列（#49 實測）
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}::document/AWS-StartEC2Instance
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:automation-execution/*
+                  - !Sub arn:aws:ssm:${AWS::Region}:*:automation-definition/AWS-StartEC2Instance:*
               # 4. 只能把「自己這張角色」交給 ssm 用（iam:PassRole 鎖到自己 + 限 ssm）
               - Sid: PassSelfToSsmOnly
                 Effect: Allow
