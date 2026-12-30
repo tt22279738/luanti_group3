@@ -74,7 +74,8 @@ Resources:
           import boto3
 
           # 自己組和 AWS 服務用的角色，平常不通知
-          OURS = ("AccountFullAccessRole", "AWSServiceRoleFor", "luanti-team3-host-role")
+          OURS = ("AccountFullAccessRole", "AWSServiceRoleFor", "luanti-team3-host-role",
+                  "team3-r3-sg-heal")  # R3 的防火牆自動還原（#78）
           DID = {
               "StopInstances": "關了主機",
               "RebootInstances": "重開了主機",
