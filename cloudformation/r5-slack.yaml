@@ -95,6 +95,11 @@ Resources:
                   if m.get("NewStateValue") == "ALARM":
                       return ":rotating_light: 告警：" + bad + when + "\n" + (m.get("AlarmDescription") or "")
                   return ":grey_question: 資料不足：" + name + when
+              if (subject or "").startswith("【"):
+                  # team3-r5-writer 改寫好的通知（#76），和信件是同一份，只加上圖示和粗體
+                  icon = ("white_check_mark" if "已恢復" in subject[:6]
+                          else "rotating_light" if "處理】" in subject else "warning")
+                  return ":" + icon + ": *" + subject + "*\n" + message[:1500]
               if isinstance(m, str):
                   # 主機正在停止的通知（r5-monitoring.yaml 的 StopRule），是一句用雙引號包起來的中文
                   return ":warning: " + m[:500]
