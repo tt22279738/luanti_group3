@@ -12,7 +12,8 @@ from datetime import datetime, timedelta, timezone
 REGION = "ap-southeast-2"
 GROUP = "/team3/luanti/cloudtrail"
 # 自己組平常用的角色；不在這裡面的都當成要注意的操作
-OURS = ("AccountFullAccessRole", "AWSServiceRoleFor", "luanti-team3-host-role")
+OURS = ("AccountFullAccessRole", "AWSServiceRoleFor", "luanti-team3-host-role",
+        "team3-r3-sg-heal")  # R3 的防火牆自動還原（#78）
 EVENTS = {
     "StopInstances": ("E1", "關主機"),
     "RebootInstances": ("E1", "重開主機"),
