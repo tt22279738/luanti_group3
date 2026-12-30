@@ -176,8 +176,21 @@ aws cloudformation deploy --stack-name team3-r3-sg-heal --template-file cloudfor
 
 - 還原後沒有重複動作。測試用的安全群組和堆疊已刪除。
 - 還原本身也算修改規則，R6 的告警可能會多響一次。
-- 主機的安全群組整個被換掉時，不會自動換回，要手動處理（#66 第 2 項）。
+- 主機的安全群組整個被換掉時，這一份不會處理，見下面的 #83。
 - 移除：刪除堆疊 `team3-r3-sg-heal`，不會影響安全群組現在的規則。
+
+## 主機安全群組自動換回（#83，還沒安裝）
+
+範本是 `cloudformation/r3-host-sg-heal.yaml`，跟 #78 是分開的堆疊。主機的安全群組被換掉、多加或移除時，換回只掛 `luanti-game-sg`。`Mode` 和 `result` 的意思跟 #78 一樣。
+
+```bash
+aws cloudformation deploy --stack-name team3-r3-sg-heal-host --template-file cloudformation/r3-host-sg-heal.yaml --parameter-overrides InstanceId=<主機 ID> NetworkInterfaceId=<主機網路介面 ID> SecurityGroupId=<安全群組 ID> Mode=observe --capabilities CAPABILITY_IAM
+```
+
+- 堆疊名稱要用 `team3-r3-sg-heal` 開頭，R6 的「誰做的」通知才會排除它。
+- 主機重建後 ID 會變，要用新的 ID 更新這個堆疊。
+- 要正常更換主機的安全群組時，先改回 `observe`。
+- 只用假資料在本機測過，還沒在 AWS 上跑過。
 
 ## 重建環境
 
