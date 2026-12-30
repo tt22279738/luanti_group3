@@ -117,6 +117,7 @@ aws logs put-metric-filter --region ap-southeast-2 \
 
 ![資料事件設定](evidence/card-57/1-data-events.png)
 ![上傳有被記錄](evidence/card-57/2-put-object.png)
+![刪除有被記錄](evidence/card-57/3-delete-object.png)
 
 **注意**：資料事件不會出現在 CloudTrail 的「事件歷史記錄」，要到 CloudWatch 的 `/team3/luanti/cloudtrail` 查。
 
