@@ -1,0 +1,200 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: team3 R3 - put the game security group back when the host is moved to another one
+
+# R3 主機安全群組自動換回（#83，R1 和 R2 在 #66 回覆過）。
+# 流程：有人換掉主機的安全群組 → CloudTrail 記錄 → EventBridge → Lambda 檢查並換回。
+#
+# 正確狀態：遊戲主機的主要網路介面只掛 luanti-game-sg 一個安全群組。
+# 規則被改由 r3-sg-heal.yaml（#78）負責，兩份是分開的堆疊，互不影響。
+#
+# Mode 有兩種：
+#   observe（預設）：只記錄「會怎麼改」，不動手，也沒有修改主機的權限。
+#   enforce：真的換回。
+# 要正常更換主機的安全群組時（包含更新 r2-host.yaml 的 SecurityGroupId），先把 Mode 改成 observe。
+#
+# 主機重建後，執行個體和網路介面的 ID 都會變，要用新的 ID 更新這個堆疊。
+# 主機另外加掛第二張網路介面，不在這份範本的範圍。
+# 不加新告警。堆疊名稱用 team3-r3-sg-heal 開頭，R6 的「誰做的」通知才會排除這支程式。
+# 需要 R6 的 CloudTrail 線索（team3-luanti-audit-trail）開著，EventBridge 才收得到事件。
+# 本檔不能放任何金鑰、帳號 ID、玩家 IP 或姓名。
+
+Parameters:
+  InstanceId:
+    Type: AWS::EC2::Instance::Id
+    Description: Host to protect. Use a test host first, then the game host.
+  NetworkInterfaceId:
+    Type: String
+    AllowedPattern: "^eni-[0-9a-f]+$"
+    Description: Primary network interface of that host
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: The only security group the host should have (luanti-game-sg)
+  Mode:
+    Type: String
+    Default: observe
+    AllowedValues: [observe, enforce]
+    Description: observe only writes logs, enforce puts the security group back
+
+Conditions:
+  Enforce: !Equals [!Ref Mode, enforce]
+
+Resources:
+  # 還原紀錄，報告會用到，留 30 天
+  HealLogs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}
+      RetentionInDays: 30
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R3}
+
+  HealRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-own-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt HealLogs.Arn
+        # 查詢網路介面的動作不支援指定單一資源，只能寫 *，但只能看不能改
+        - PolicyName: read-interfaces
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeNetworkInterfaces
+                Resource: "*"
+        # 只有 enforce 才有修改權限：只能改這一台的這張網路介面，也只能換成指定的安全群組
+        - !If
+          - Enforce
+          - PolicyName: restore-one-host
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: ec2:ModifyNetworkInterfaceAttribute
+                  Resource:
+                    - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/${NetworkInterfaceId}
+                    - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${SecurityGroupId}
+                    - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}
+          - !Ref AWS::NoValue
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R3}
+
+  Healer:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      Description: Keep the game host on one expected security group
+      Runtime: nodejs24.x
+      Handler: index.handler
+      Role: !GetAtt HealRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      LoggingConfig: {LogGroup: !Ref HealLogs}
+      Environment:
+        Variables:
+          ENI_ID: !Ref NetworkInterfaceId
+          SG_ID: !Ref SecurityGroupId
+          MODE: !Ref Mode
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R3}
+      Code:
+        ZipFile: |
+          const {
+            EC2Client, DescribeNetworkInterfacesCommand, ModifyNetworkInterfaceAttributeCommand,
+          } = require("@aws-sdk/client-ec2");
+
+          const ec2 = new EC2Client({});
+          const { ENI_ID, SG_ID, MODE } = process.env;
+          const taipei = (d) => new Date(d).toLocaleString("sv-SE", { timeZone: "Asia/Taipei" });
+
+          async function read() {
+            const r = await ec2.send(new DescribeNetworkInterfacesCommand({ NetworkInterfaceIds: [ENI_ID] }));
+            return r.NetworkInterfaces[0].Groups;
+          }
+          const isOk = (groups) => groups.length === 1 && groups[0].GroupId === SG_ID;
+          const show = (groups) => groups.map((g) => `${g.GroupName} ${g.GroupId}`);
+
+          exports.handler = async (event) => {
+            const detail = event.detail || {};
+            const log = {
+              mode: MODE,
+              changed_at: event.time ? taipei(event.time) : "manual",
+              change: detail.eventName || "manual",
+              started_at: taipei(Date.now()),
+            };
+            let groups = await read();
+            log.before = show(groups);
+            if (isOk(groups)) {
+              // 改的是別台主機或別的設定，或已經換回來了
+              log.result = "OK_NO_ACTION";
+            } else if (MODE !== "enforce") {
+              log.result = "WOULD_RESTORE";
+              log.would_set = SG_ID;
+            } else {
+              const errors = [];
+              // 一次整組換回，中間不會有沒掛安全群組的空檔。最多做兩輪，避免同時有人在改
+              for (let i = 0; i < 2 && !isOk(groups); i++) {
+                try {
+                  await ec2.send(new ModifyNetworkInterfaceAttributeCommand({ NetworkInterfaceId: ENI_ID, Groups: [SG_ID] }));
+                } catch (e) {
+                  errors.push(`${e.name}: ${e.message}`.replace(/\d{12}/g, "<account>"));
+                }
+                groups = await read();
+              }
+              log.after = show(groups);
+              log.result = isOk(groups) ? "RESTORED" : "RESTORE_FAILED";
+              if (errors.length) log.errors = errors;
+            }
+            log.finished_at = taipei(Date.now());
+            console.log(JSON.stringify(log));
+            // 沒換回成功就回報失敗，Lambda 會自動再試兩次
+            if (log.result === "RESTORE_FAILED") throw new Error("RESTORE_FAILED");
+            return log;
+          };
+
+  # 任何主機的設定被改都會啟動，由 Lambda 判斷遊戲主機的安全群組有沒有被換掉
+  ChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Security groups of a host may have changed
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName:
+            - ModifyInstanceAttribute
+            - ModifyNetworkInterfaceAttribute
+      Targets:
+        - {Id: healer, Arn: !GetAtt Healer.Arn}
+
+  AllowEvents:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Healer
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ChangeRule.Arn
+
+Outputs:
+  Mode:
+    Value: !Ref Mode
+  LogGroup:
+    Description: Restore records
+    Value: !Ref HealLogs
