@@ -20,6 +20,8 @@ export AWS_DEFAULT_REGION=ap-southeast-2
 
 ### 安全群組規則被改，怎麼還原（E3）
 
+**自動還原已打開（[#78](#安全群組自動還原78)），通常幾秒內會自己改回來。** 先跑第 1 步，如果只有 UDP 30000 就不用動手；沒有改回來，再照下面手動還原。
+
 正確的傳入規則**只有一條**：
 
 | 通訊協定 | 連接埠 | 來源 |
@@ -42,7 +44,7 @@ export AWS_DEFAULT_REGION=ap-southeast-2
    ```
 4. 再跑一次第 1 步，確認只剩 UDP 30000，並用遊戲客戶端連線。
 
-第 1 步在 2026-12-29 17:35 執行過，第 2 步是建立時用過的指令。第 3 步還沒有實際跑過，整套還原流程也還沒有演練過。
+2026-12-30 22:16 在正式的安全群組演練過第 1、2 步，從被刪到加回 4 秒（只算執行指令，不含發現問題和登入的時間）。第 3 步的手動指令還沒有實際跑過。
 
 ### 有人鬧場，怎麼封鎖和解除（E6）
 
@@ -142,9 +144,9 @@ Flow Logs 也記到這次封鎖：桌機的 IP 有 356 個封包被 REJECT，筆
 ![主機的玩家進出紀錄](evidence/card-19/4-server-log.png)
 ![Flow Logs 拒絕紀錄](evidence/card-19/5-flow-logs-reject.png)
 
-## 安全群組自動還原（#78，還沒安裝）
+## 安全群組自動還原（#78）
 
-R1 在 #66 同意。範本是 `cloudformation/r3-sg-heal.yaml`：規則被改時，CloudTrail 記錄 → EventBridge → Lambda 檢查，把規則改回只有 UDP 30000、傳出全部放行。
+2026-12-30 22:17 在正式的 `luanti-game-sg` 打開，現在是 `enforce`。R1 在 #66 同意。範本是 `cloudformation/r3-sg-heal.yaml`：規則被改時，CloudTrail 記錄 → EventBridge → Lambda 檢查，把規則改回只有 UDP 30000、傳出全部放行。
 
 | 模式 | 做什麼 |
 |---|---|
@@ -160,7 +162,22 @@ aws cloudformation deploy --stack-name team3-r3-sg-heal --template-file cloudfor
 - 打開還原：同一個指令，`Mode` 改成 `enforce`。
 - **要正常修改規則時，先改回 `observe`**，不然會被改回去。
 - 紀錄在日誌群組 `/aws/lambda/team3-r3-sg-heal`，時間是台灣時間。`result` 的意思：`OK_NO_ACTION` 規則正常、`WOULD_RESTORE` 需要還原但只記錄、`RESTORED` 已還原、`RESTORE_FAILED` 還原失敗，請照上面 E3 的步驟手動處理。
-- 只用假資料在本機測過，還沒在 AWS 上跑過。
+
+**測試結果**（2026-12-30，時間是 AWS 的紀錄，每種只測一次）
+
+| 安全群組 | 情況 | 被改 | 還原 | 花多久 |
+|---|---|---|---|---|
+| 測試用 | 刪掉 UDP 30000 | 21:53:06 | 21:53:10 | 4 秒 |
+| 測試用 | 多開 TCP 22 | 21:53:40 | 21:53:42 | 2 秒 |
+| 測試用 | 來源改成單一 IP | 21:54:28 | 21:54:32 | 4 秒 |
+| 正式 | 刪掉 UDP 30000 | 22:19:20 | 22:19:22 | 2 秒 |
+
+![正式安全群組的還原紀錄](evidence/card-78/1-restore-log.png)
+
+- 還原後沒有重複動作。測試用的安全群組和堆疊已刪除。
+- 還原本身也算修改規則，R6 的告警可能會多響一次。
+- 主機的安全群組整個被換掉時，不會自動換回，要手動處理（#66 第 2 項）。
+- 移除：刪除堆疊 `team3-r3-sg-heal`，不會影響安全群組現在的規則。
 
 ## 重建環境
 
@@ -178,5 +195,5 @@ aws cloudformation deploy --stack-name team3-r3-network --template-file cloudfor
 
 ## 限制
 
-- 封鎖和還原目前都是手動。安全群組自動還原的範本寫好了，還沒安裝（#78）。
+- 安全群組規則會自動還原（#78），封鎖 IP 還是手動。
 - NACL 由三個子網路共用，封鎖規則會同時作用在三個子網路。
