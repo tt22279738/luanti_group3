@@ -133,7 +133,7 @@ Resources:
             $D/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:$D/etc/team3-agent.json
 
   # T14 停機通知（快）：主機一開始停止就通知。
-  # 內容用 Amazon Q Developer 規定的格式，Slack 才收得到（#37），所以 email 看到的會是 JSON
+  # 內容是一句中文，信箱和 Slack 都看得懂（#59）。外面那對雙引號是 EventBridge 規定要有的
   StopRule:
     Type: AWS::Events::Rule
     Condition: HasHost
@@ -151,15 +151,7 @@ Resources:
           Arn: !Ref AlertsTopic
           InputTransformer:
             InputPathsMap: {state: $.detail.state, time: $.time}
-            InputTemplate: |
-              {
-                "version": "1.0",
-                "source": "custom",
-                "content": {
-                  "title": "[E1] Luanti 主機正在停止",
-                  "description": "狀態 <state>，UTC 時間 <time>。如果不是組員自己關機，請通知 R1，由 R2 重新開機。"
-                }
-              }
+            InputTemplate: '"[E1] Luanti 主機正在停止。狀態 <state>，UTC 時間 <time>，加 8 小時就是台灣時間。如果不是組員自己關機，請通知 R1，由 R2 重新開機。"'
 
   # T14 停機告警（保險）：狀態檢查失敗，或主機停了沒有資料，都會響
   DownAlarm:
