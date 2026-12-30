@@ -1,0 +1,169 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: team3 R6 - tell team3-alerts who did it (EventBridge, Lambda, SNS)
+
+# R6「誰做的」通知範本（#71）：CloudTrail → EventBridge → Lambda → SNS team3-alerts → Slack 和信箱。
+# 自己組以外的人關主機、對主機下指令、改防火牆、刪備份時，送一句中文：誰、幾點（台灣時間）、做了什麼。
+#
+# 要先有：
+#   - 堆疊 team3-r5-monitoring（提供 team3-alerts）
+#   - CloudTrail 線索 team3-luanti-audit-trail，已開 R4 備份桶的寫入資料事件（#57）。沒開的話收不到刪備份
+#
+# 測試：更新堆疊，把 NotifyOwnTeam 改成 yes，自己做一次動作，收到通知後改回 no。
+
+Parameters:
+  NotifyOwnTeam:
+    Type: String
+    Default: "no"
+    AllowedValues: ["yes", "no"]
+    Description: Use yes only for testing. With no, actions by our own team and AWS services are ignored.
+
+Resources:
+  # Lambda 自己的 log，留 7 天就好
+  WhoLogs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/team3-r6-who
+      RetentionInDays: 7
+
+  # 只能寫自己的 log、送訊息到 team3-alerts，沒有其他權限
+  WhoRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-own-logs-and-publish
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt WhoLogs.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !ImportValue team3-r5-AlertsTopicArn
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R6}
+
+  Who:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: team3-r6-who
+      Description: Turn a CloudTrail event into one Chinese sentence and send it to team3-alerts
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt WhoRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      LoggingConfig: {LogGroup: !Ref WhoLogs}
+      Environment:
+        Variables:
+          TOPIC: !ImportValue team3-r5-AlertsTopicArn
+          NOTIFY_OWN: !Ref NotifyOwnTeam
+      Code:
+        ZipFile: |
+          import json, os, time
+          from datetime import datetime, timedelta, timezone
+          import boto3
+
+          # 自己組和 AWS 服務用的角色，平常不通知
+          OURS = ("AccountFullAccessRole", "AWSServiceRoleFor", "luanti-team3-host-role")
+          DID = {
+              "StopInstances": "關了主機",
+              "RebootInstances": "重開了主機",
+              "TerminateInstances": "刪除了主機",
+              "SendCommand": "對主機下了指令",
+              "ModifyInstanceAttribute": "改了主機設定",
+              "ModifyNetworkInterfaceAttribute": "改了主機網卡設定",
+              "AuthorizeSecurityGroupIngress": "新增了防火牆傳入規則",
+              "RevokeSecurityGroupIngress": "移除了防火牆傳入規則",
+              "AuthorizeSecurityGroupEgress": "新增了防火牆傳出規則",
+              "RevokeSecurityGroupEgress": "移除了防火牆傳出規則",
+              "ModifySecurityGroupRules": "修改了防火牆規則",
+              "DeleteObject": "刪了備份檔",
+              "DeleteObjects": "刪了備份檔",
+          }
+          recent = {}
+
+          def who(u):
+              issuer = (u.get("sessionContext") or {}).get("sessionIssuer") or {}
+              return issuer.get("userName") or u.get("userName") or u.get("type") or "不明身分"
+
+          def target(d):
+              p = d.get("requestParameters") or {}
+              t = p.get("documentName") or p.get("groupId") or p.get("key") or ""
+              return "（" + t.split("document/")[-1] + "）" if t else ""
+
+          def sentence(d):
+              t = datetime.strptime(d["eventTime"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+              when = t.astimezone(timezone(timedelta(hours=8))).strftime("%m/%d %H:%M:%S")
+              did = DID.get(d["eventName"], d["eventName"]) + target(d)
+              if d.get("errorCode"):
+                  did = "嘗試操作但失敗：" + did
+              return f"[R6] {who(d['userIdentity'])} 在台灣時間 {when} {did}。請 R5 通知 R1。"
+
+          def handler(event, context):
+              d = event["detail"]
+              u = d["userIdentity"]
+              name = who(u)
+              ours = u.get("type") == "AWSService" or name.startswith(OURS)
+              if ours and os.environ["NOTIFY_OWN"] != "yes":
+                  print("skip own team", d["eventName"])
+                  return
+              # 一次刪很多檔案時，同一個人 5 分鐘內只通知一次，避免洗版
+              key = (name, "delete", bool(d.get("errorCode")))
+              many = d["eventName"].startswith("DeleteObject")
+              if many and time.time() - recent.get(key, 0) < 300:
+                  print("skip repeated delete")
+                  return
+              boto3.client("sns").publish(
+                  TopicArn=os.environ["TOPIC"], Subject="team3 who did it",
+                  Message=json.dumps(sentence(d), ensure_ascii=False))
+              if many:
+                  recent[key] = time.time()
+              print("sent", d["eventName"])
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R6}
+
+  WhoRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: team3-r6-who
+      Description: Host stop, host commands, security group changes and backup deletes, from CloudTrail
+      EventPattern:
+        source: [aws.ec2, aws.ssm, aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName:
+            - StopInstances
+            - RebootInstances
+            - TerminateInstances
+            - SendCommand
+            - ModifyInstanceAttribute
+            - ModifyNetworkInterfaceAttribute
+            - AuthorizeSecurityGroupIngress
+            - RevokeSecurityGroupIngress
+            - AuthorizeSecurityGroupEgress
+            - RevokeSecurityGroupEgress
+            - ModifySecurityGroupRules
+            - DeleteObject
+            - DeleteObjects
+      Targets:
+        - Id: who
+          Arn: !GetAtt Who.Arn
+
+  AllowEvents:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Who
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt WhoRule.Arn
