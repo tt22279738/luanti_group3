@@ -108,7 +108,7 @@ Resources:
               did = DID.get(d["eventName"], d["eventName"]) + target(d)
               if d.get("errorCode"):
                   did = "嘗試操作但失敗：" + did
-              return f"[R6] {who(d['userIdentity'])} 在台灣時間 {when} {did}。請 R5 通知 R1。"
+              return f"【誰做的】{who(d['userIdentity'])} 在台灣時間 {when} {did}。請 R5 通知 R1。"
 
           def handler(event, context):
               d = event["detail"]
