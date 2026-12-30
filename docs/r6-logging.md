@@ -31,7 +31,7 @@
 - 結果：`PlayerJoins` 在 15:05 出現數值 1。
 - 名稱要和 R5 儀表板的「玩家加入次數」一致，改名前先跟 R5 說。
 - 篩選器只計算建立之後的紀錄，之前的不會補算。
-- R5 的儀表板有沒有顯示數字，等 R5 在 #22 驗收。
+- R5 的儀表板有顯示這個數字，R5 已在 #22 驗收。
 
 ![篩選器設定上半](evidence/card-22/2-filter-settings-1.png)
 ![篩選器設定下半](evidence/card-22/3-filter-settings-2.png)
@@ -84,7 +84,7 @@ aws logs put-metric-filter --region ap-southeast-2 \
 
 - 第一次：15:57:01 新增規則，15:58 Slack 收到通知。CloudTrail 事件歷史記錄查得到是誰、幾點改的。
 - 第二次：16:19 信箱收到通知。
-- 測試群組是否已刪除：待確認。
+- 測試群組已刪除。
 
 ![篩選器](evidence/card-54/1-filter.png)
 ![告警名稱與通知](evidence/card-54/2-alarm-action.png)
@@ -94,3 +94,45 @@ aws logs put-metric-filter --region ap-southeast-2 \
 ![是誰、幾點改的](evidence/card-54/6-who-when.png)
 
 **告警響了怎麼查**：CloudTrail →「事件歷史記錄」，用事件名稱（例如 `AuthorizeSecurityGroupIngress`）搜尋，看使用者名稱和事件時間，再通知 R3 恢復規則。
+
+## T19 記錄誰刪了備份檔
+
+2026-12-29 在主控台設定，2026-12-30 測試完成，對應 #57。
+
+一般的 CloudTrail 紀錄不包含「檔案被刪」，要另外開啟 S3 資料事件。
+
+| 欄位 | 設定 |
+|---|---|
+| 線索 | `team3-luanti-audit-trail` |
+| 資料事件類型 | S3 |
+| 選取器名稱 | `r4-backup-write` |
+| 範圍 | 只有 R4 的備份桶（`resources.ARN` 開頭是備份桶） |
+| 條件 | `readOnly` 等於 `false`，只記上傳和刪除，不記讀取 |
+| 費用 | 每 10 萬筆 US$0.10 |
+
+**測試結果**
+
+- 上傳：2026-12-29 17:00:04，主機角色 `luanti-team3-host-role` 上傳 `world-20261229-090001.tar.gz`，有記錄到。
+- 刪除：2026-12-30 17:05:41，R6 刪除測試檔 `r6-test/delete-me.txt`，有記錄到。測試前 R4 在 #70 同意，沒有動到 `world/` 的備份。
+
+![資料事件設定](evidence/card-57/1-data-events.png)
+![上傳有被記錄](evidence/card-57/2-put-object.png)
+![刪除有被記錄](evidence/card-57/3-delete-object.png)
+
+**注意**：資料事件不會出現在 CloudTrail 的「事件歷史記錄」，要到 CloudWatch 的 `/team3/luanti/cloudtrail` 查。
+
+## 出事時怎麼查是誰、幾點
+
+`scripts/r6-query.py` 會一次列出 E1～E4 的操作，只查詢，不會改 AWS。先上傳到 CloudShell，再執行：
+
+```bash
+python3 r6-query.py 3        # 最近 3 小時，只列不是自己組做的
+python3 r6-query.py 3 all    # 連自己組的也列出來
+```
+
+- 結果會存成 `r6-result.csv`，可以用 Excel 開。每次執行會蓋掉上一次的檔案。
+- 紀錄大約晚 5 分鐘才查得到，查不到就等一下再查。
+- 「成功」是指令有送出。E2 有沒有真的執行成功，要看 Systems Manager 的 Run Command 命令歷史記錄。
+- 用角色名稱判斷是不是自己組。攻擊手如果用了自己組的角色，要加 `all` 才看得到。
+- 結果含使用者 ID，貼到公開的地方前要先遮住。
+- 2026-12-30 在 CloudShell 實際跑過，還沒有用真的攻擊紀錄測過。
