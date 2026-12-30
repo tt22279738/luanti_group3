@@ -142,6 +142,26 @@ Flow Logs 也記到這次封鎖：桌機的 IP 有 356 個封包被 REJECT，筆
 ![主機的玩家進出紀錄](evidence/card-19/4-server-log.png)
 ![Flow Logs 拒絕紀錄](evidence/card-19/5-flow-logs-reject.png)
 
+## 安全群組自動還原（#78，還沒安裝）
+
+R1 在 #66 同意。範本是 `cloudformation/r3-sg-heal.yaml`：規則被改時，CloudTrail 記錄 → EventBridge → Lambda 檢查，把規則改回只有 UDP 30000、傳出全部放行。
+
+| 模式 | 做什麼 |
+|---|---|
+| `observe`（預設） | 只記錄會怎麼改，沒有修改安全群組的權限 |
+| `enforce` | 真的還原，只能改指定的那一個安全群組 |
+
+安裝（`observe`）：
+
+```bash
+aws cloudformation deploy --stack-name team3-r3-sg-heal --template-file cloudformation/r3-sg-heal.yaml --parameter-overrides SecurityGroupId=sg-03b1a614c35feabcf Mode=observe --capabilities CAPABILITY_IAM
+```
+
+- 打開還原：同一個指令，`Mode` 改成 `enforce`。
+- **要正常修改規則時，先改回 `observe`**，不然會被改回去。
+- 紀錄在日誌群組 `/aws/lambda/team3-r3-sg-heal`，時間是台灣時間。`result` 的意思：`OK_NO_ACTION` 規則正常、`WOULD_RESTORE` 需要還原但只記錄、`RESTORED` 已還原、`RESTORE_FAILED` 還原失敗，請照上面 E3 的步驟手動處理。
+- 只用假資料在本機測過，還沒在 AWS 上跑過。
+
 ## 重建環境
 
 現有的安全群組和 Flow Logs 是用上面的指令建的。要重建時，可以改用範本 `cloudformation/r3-network.yaml` 一次建好安全群組、日誌群組、IAM 角色和 Flow Logs：
@@ -158,5 +178,5 @@ aws cloudformation deploy --stack-name team3-r3-network --template-file cloudfor
 
 ## 限制
 
-- 封鎖和還原目前都是手動，還沒有自動化。
+- 封鎖和還原目前都是手動。安全群組自動還原的範本寫好了，還沒安裝（#78）。
 - NACL 由三個子網路共用，封鎖規則會同時作用在三個子網路。

@@ -1,0 +1,239 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: team3 R3 - restore the game security group when its rules are changed
+
+# R3 安全群組自動還原（#78，R1 在 #66 同意）。
+# 流程：有人改安全群組規則 → CloudTrail 記錄 → EventBridge → Lambda 檢查並還原。
+#
+# 正確狀態：傳入只有 UDP 30000（0.0.0.0/0），傳出全部放行。
+#
+# Mode 有兩種：
+#   observe（預設）：只記錄「會怎麼改」，不動手，也沒有修改安全群組的權限。
+#   enforce：真的還原。
+# 組員要正常修改規則時，先把 Mode 改成 observe，改完再改回 enforce，不然會被改回去。
+#
+# 不加新告警，通知沿用 R6 的 team3-sg-changed。還原也算一次修改，所以 R6 的告警可能再響一次。
+# 主機的安全群組整個被換掉，不在這份範本的範圍（#66 第 2 項，另外開卡）。
+# 需要 R6 的 CloudTrail 線索（team3-luanti-audit-trail）開著，EventBridge 才收得到事件。
+# 本檔不能放任何金鑰、帳號 ID、玩家 IP 或姓名。
+
+Parameters:
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group to protect. Use a test group first, then luanti-game-sg.
+  Mode:
+    Type: String
+    Default: observe
+    AllowedValues: [observe, enforce]
+    Description: observe only writes logs, enforce restores the rules
+
+Conditions:
+  Enforce: !Equals [!Ref Mode, enforce]
+
+Resources:
+  # 還原紀錄，報告會用到，留 30 天
+  HealLogs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}
+      RetentionInDays: 30
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R3}
+
+  HealRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-own-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt HealLogs.Arn
+        # 查詢規則的動作不支援指定單一安全群組，只能寫 *，但只能看不能改
+        - PolicyName: read-rules
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeSecurityGroupRules
+                Resource: "*"
+        # 只有 enforce 才有修改權限，而且只能改指定的那一個安全群組
+        - !If
+          - Enforce
+          - PolicyName: restore-one-security-group
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - ec2:AuthorizeSecurityGroupIngress
+                    - ec2:AuthorizeSecurityGroupEgress
+                    - ec2:RevokeSecurityGroupIngress
+                    - ec2:RevokeSecurityGroupEgress
+                  Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${SecurityGroupId}
+          - !Ref AWS::NoValue
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R3}
+
+  Healer:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      Description: Compare one security group with the expected rules and restore it
+      Runtime: nodejs24.x
+      Handler: index.handler
+      Role: !GetAtt HealRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      LoggingConfig: {LogGroup: !Ref HealLogs}
+      Environment:
+        Variables:
+          SG_ID: !Ref SecurityGroupId
+          MODE: !Ref Mode
+      Tags:
+        - {Key: Project, Value: luanti-group3}
+        - {Key: Owner, Value: R3}
+      Code:
+        ZipFile: |
+          const {
+            EC2Client, DescribeSecurityGroupRulesCommand,
+            AuthorizeSecurityGroupIngressCommand, AuthorizeSecurityGroupEgressCommand,
+            RevokeSecurityGroupIngressCommand, RevokeSecurityGroupEgressCommand,
+          } = require("@aws-sdk/client-ec2");
+
+          const ec2 = new EC2Client({});
+          const { SG_ID, MODE } = process.env;
+          const ANY = "0.0.0.0/0";
+          // 正確狀態。要改開放的埠，改這裡，也要改 r3-network.yaml
+          const WANT = {
+            in: { text: `udp 30000 ${ANY}`, perm: { IpProtocol: "udp", FromPort: 30000, ToPort: 30000, IpRanges: [{ CidrIp: ANY }] } },
+            out: { text: `all all ${ANY}`, perm: { IpProtocol: "-1", IpRanges: [{ CidrIp: ANY }] } },
+          };
+          const taipei = (d) => new Date(d).toLocaleString("sv-SE", { timeZone: "Asia/Taipei" });
+
+          // 一條規則寫成一行字，例如 udp 30000 0.0.0.0/0
+          function text(r) {
+            const all = r.IpProtocol === "-1";
+            const port = all ? "all" : r.FromPort === r.ToPort ? `${r.FromPort}` : `${r.FromPort}-${r.ToPort}`;
+            const peer = r.CidrIpv4 || r.CidrIpv6 || r.PrefixListId || (r.ReferencedGroupInfo || {}).GroupId;
+            return `${all ? "all" : r.IpProtocol} ${port} ${peer}`;
+          }
+
+          async function read() {
+            const rules = { in: [], out: [] };
+            let NextToken;
+            do {
+              const page = await ec2.send(new DescribeSecurityGroupRulesCommand({
+                Filters: [{ Name: "group-id", Values: [SG_ID] }], NextToken,
+              }));
+              for (const r of page.SecurityGroupRules) {
+                rules[r.IsEgress ? "out" : "in"].push({ id: r.SecurityGroupRuleId, text: text(r) });
+              }
+              NextToken = page.NextToken;
+            } while (NextToken);
+            return rules;
+          }
+
+          function diff(rules) {
+            const d = {};
+            for (const k of ["in", "out"]) {
+              d[k] = {
+                missing: !rules[k].some((r) => r.text === WANT[k].text),
+                extra: rules[k].filter((r) => r.text !== WANT[k].text),
+              };
+            }
+            d.ok = !d.in.missing && !d.out.missing && !d.in.extra.length && !d.out.extra.length;
+            return d;
+          }
+
+          const show = (rules) => ({ in: rules.in.map((r) => r.text), out: rules.out.map((r) => r.text) });
+
+          exports.handler = async (event) => {
+            const detail = event.detail || {};
+            const log = {
+              mode: MODE,
+              changed_at: event.time ? taipei(event.time) : "manual",
+              change: detail.eventName || "manual",
+              started_at: taipei(Date.now()),
+            };
+            const before = await read();
+            log.before = show(before);
+            let d = diff(before);
+            if (d.ok) {
+              // 改的是別的安全群組，或已經還原好了
+              log.result = "OK_NO_ACTION";
+            } else if (MODE !== "enforce") {
+              log.result = "WOULD_RESTORE";
+              log.would_add = ["in", "out"].filter((k) => d[k].missing).map((k) => `${k} ${WANT[k].text}`);
+              log.would_remove = ["in", "out"].flatMap((k) => d[k].extra.map((r) => `${k} ${r.text}`));
+            } else {
+              const errors = [];
+              const run = async (cmd) => {
+                try { await ec2.send(cmd); } catch (e) { errors.push(`${e.name}: ${e.message}`.replace(/\d{12}/g, "<account>")); }
+              };
+              // 先加回缺的，讓玩家先連得上，再刪多的。最多做兩輪，避免同時有人在改
+              for (let i = 0; i < 2 && !d.ok; i++) {
+                const perm = (k) => ({ GroupId: SG_ID, IpPermissions: [WANT[k].perm] });
+                const ids = (k) => ({ GroupId: SG_ID, SecurityGroupRuleIds: d[k].extra.map((r) => r.id) });
+                if (d.in.missing) await run(new AuthorizeSecurityGroupIngressCommand(perm("in")));
+                if (d.out.missing) await run(new AuthorizeSecurityGroupEgressCommand(perm("out")));
+                if (d.in.extra.length) await run(new RevokeSecurityGroupIngressCommand(ids("in")));
+                if (d.out.extra.length) await run(new RevokeSecurityGroupEgressCommand(ids("out")));
+                const after = await read();
+                log.after = show(after);
+                d = diff(after);
+              }
+              log.result = d.ok ? "RESTORED" : "RESTORE_FAILED";
+              if (errors.length) log.errors = errors;
+            }
+            log.finished_at = taipei(Date.now());
+            console.log(JSON.stringify(log));
+            // 沒還原成功就回報失敗，Lambda 會自動再試兩次
+            if (log.result === "RESTORE_FAILED") throw new Error("RESTORE_FAILED");
+            return log;
+          };
+
+  # 任何安全群組的規則被改都會啟動，由 Lambda 判斷遊戲用的那個有沒有被改壞
+  ChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Security group rules changed
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName:
+            - AuthorizeSecurityGroupIngress
+            - AuthorizeSecurityGroupEgress
+            - RevokeSecurityGroupIngress
+            - RevokeSecurityGroupEgress
+            - ModifySecurityGroupRules
+      Targets:
+        - {Id: healer, Arn: !GetAtt Healer.Arn}
+
+  AllowEvents:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Healer
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ChangeRule.Arn
+
+Outputs:
+  Mode:
+    Value: !Ref Mode
+  LogGroup:
+    Description: Restore records
+    Value: !Ref HealLogs
