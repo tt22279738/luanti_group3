@@ -133,10 +133,10 @@ Resources:
           # 名稱 → (標題, 發生什麼, 要做什麼, 做到什麼算完成)
           BAD = {
               "stopping": ("【R2 確認】遊戲主機正在關機", "主機開始關機，玩家會斷線。",
-                  "組員自己關的，不用處理。不是的話，R5 通知 R1。主機 2 分鐘內沒有自己開回來，R2 就手動開機。",
+                  "不是組員關的，R2 馬上開機，R5 通知 R1。",
                   "主機開著，遊戲連得上。"),
-              "team3-luanti-down": ("【R2 處理】遊戲主機停機，或檢查失敗", "主機連續 2 分鐘檢查失敗，或收不到資料。",
-                  "R2 到 AWS 的 EC2 看主機。顯示「已停止」就啟動，顯示「執行中」就重新開機。",
+              "team3-luanti-down": ("【R2 處理】主機開著，但檢查失敗", "主機開著，但連續 2 分鐘檢查失敗，遊戲可能連不上。",
+                  "R2 到 AWS 的 EC2，把主機重新開機。",
                   "狀態檢查 3/3 通過，遊戲連得上。"),
               "team3-luanti-mem-high": ("【R2 處理】主機記憶體超過 65%", "記憶體連續 2 分鐘超過 65%，遊戲可能變慢或中斷。",
                   "R2 登入主機，找出最吃記憶體的程式。確認不是遊戲，再停掉它。",
@@ -150,6 +150,7 @@ Resources:
                   "R6 查是誰、幾點改的。R3 把規則改回只開 UDP 30000。", "規則只剩 UDP 30000，遊戲連得上。"),
           }
           GOOD = {
+              "running": ("【已恢復】遊戲主機已開機", "主機已開機，約 1 分鐘後可以連進遊戲。"),
               "team3-luanti-down": ("【已恢復】遊戲主機檢查正常", "主機檢查已恢復正常。"),
               "team3-luanti-mem-high": ("【已恢復】主機記憶體降回 65% 以下", "記憶體已降回 65% 以下。"),
               "team3-backup-missing": ("【已恢復】備份告警解除", "已有新的備份，或主機已關機。"),
@@ -164,7 +165,8 @@ Resources:
 
           def write(m):
               if m.get("detail-type") == "EC2 Instance State-change Notification":
-                  name, state, when = "stopping", "ALARM", taipei(m.get("time"))
+                  up = m["detail"]["state"] == "running"
+                  name, state, when = "running" if up else "stopping", "OK" if up else "ALARM", taipei(m.get("time"))
               else:
                   name, state, when = m["AlarmName"], m["NewStateValue"], taipei(m.get("StateChangeTime"))
               if state == "OK":
@@ -304,31 +306,31 @@ Resources:
             CONF
             $D/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:$D/etc/team3-agent.json
 
-  # T14 停機通知（快）：主機一開始停止就通知。文字由 Writer 改寫
+  # T14 關機和開機通知：關機一則、開機一則。文字由 Writer 改寫
   StopRule:
     Type: AWS::Events::Rule
     Condition: HasHost
     DependsOn: [WriterSubscription, RawTopicPolicy]
     Properties:
       Name: team3-luanti-stopping
-      Description: E1 - game host is being stopped
+      Description: E1 - game host is being stopped, or is running again
       EventPattern:
         source: [aws.ec2]
         detail-type: [EC2 Instance State-change Notification]
         detail:
           instance-id: [!Ref HostId]
-          state: [stopping, shutting-down]
+          state: [stopping, shutting-down, running]
       Targets:
         - {Id: alerts, Arn: !Ref RawTopic}
 
-  # T14 停機告警（保險）：狀態檢查失敗，或主機停了沒有資料，都會響
+  # T14 停機告警：主機開著，但狀態檢查失敗才響。關機由 team3-luanti-stopping 通知，不重複發
   DownAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasHost
     DependsOn: [WriterSubscription, RawTopicPolicy]
     Properties:
       AlarmName: team3-luanti-down
-      AlarmDescription: "主機停機，或狀態檢查失敗。R2 處理。"
+      AlarmDescription: "主機開著，但狀態檢查失敗。R2 處理。"
       Namespace: AWS/EC2
       MetricName: StatusCheckFailed
       Dimensions: [{Name: InstanceId, Value: !Ref HostId}]
@@ -337,12 +339,12 @@ Resources:
       EvaluationPeriods: 2
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: breaching
+      TreatMissingData: ignore
       AlarmActions: [!Ref RawTopic]
       OKActions: [!Ref RawTopic]
 
   # T15 記憶體告警：連續 2 分鐘超過 65%。
-  # 沒有資料時維持原本的狀態（ignore），所以關機和開機都不會通知，停機由 team3-luanti-down 通知。
+  # 沒有資料時維持原本的狀態（ignore），所以關機和開機都不會通知，關機由 team3-luanti-stopping 通知。
   # 代價：主機開著但 agent 壞掉時不會通知，要看儀表板才知道
   MemoryAlarm:
     Type: AWS::CloudWatch::Alarm
