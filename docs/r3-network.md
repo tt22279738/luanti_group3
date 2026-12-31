@@ -179,9 +179,9 @@ aws cloudformation deploy --stack-name team3-r3-sg-heal --template-file cloudfor
 - 主機的安全群組整個被換掉時，這一份不會處理，見下面的 #83。
 - 移除：刪除堆疊 `team3-r3-sg-heal`，不會影響安全群組現在的規則。
 
-## 主機安全群組自動換回（#83，還沒安裝）
+## 主機安全群組自動換回（#83）
 
-範本是 `cloudformation/r3-host-sg-heal.yaml`，跟 #78 是分開的堆疊。主機的安全群組被換掉、多加或移除時，換回只掛 `luanti-game-sg`。`Mode` 和 `result` 的意思跟 #78 一樣。
+2026-12-31 09:03 在正式主機打開，現在是 `enforce`。範本是 `cloudformation/r3-host-sg-heal.yaml`，跟 #78 是分開的堆疊。主機的安全群組被換掉、多加或移除時，換回只掛 `luanti-game-sg`。`Mode` 和 `result` 的意思跟 #78 一樣。
 
 ```bash
 aws cloudformation deploy --stack-name team3-r3-sg-heal-host --template-file cloudformation/r3-host-sg-heal.yaml --parameter-overrides InstanceId=<主機 ID> NetworkInterfaceId=<主機網路介面 ID> SecurityGroupId=<安全群組 ID> Mode=observe --capabilities CAPABILITY_IAM
@@ -190,7 +190,29 @@ aws cloudformation deploy --stack-name team3-r3-sg-heal-host --template-file clo
 - 堆疊名稱要用 `team3-r3-sg-heal` 開頭，R6 的「誰做的」通知才會排除它。
 - 主機重建後 ID 會變，要用新的 ID 更新這個堆疊。
 - 要正常更換主機的安全群組時，先改回 `observe`。
-- 只用假資料在本機測過，還沒在 AWS 上跑過。
+
+**緊急停用**（不用 R3 的電腦，能登入組上 AWS 就可以）
+
+1. 區域選雪梨 `ap-southeast-2`，打開 EventBridge 的「規則」，事件匯流排選 `default`。
+2. 搜尋 `team3-r3-sg-heal-host`，選名稱開頭是 `team3-r3-sg-heal-host-ChangeRule` 的那一條，按「停用」。要恢復就按「啟用」。
+
+名稱要有 `host`。`team3-r3-sg-heal-ChangeRule` 開頭的是 #78 的規則還原，不要停到。
+
+**測試結果**（時間是 AWS 的紀錄，每種只測一次）
+
+| 主機 | 情況 | 被改 | 換回 | 花多久 |
+|---|---|---|---|---|
+| 測試用 | 換成別的 | 12/30 23:41:01 | 23:41:05 | 4 秒 |
+| 測試用 | 多加一個 | 12/30 23:41:32 | 23:41:34 | 2 秒 |
+| 測試用 | 用 ModifyInstanceAttribute 換掉 | 12/30 23:42:16 | 23:42:20 | 4 秒 |
+| 正式（關機中） | 換成別的 | 12/31 09:09:04 | 09:09:07 | 3 秒 |
+
+![測試主機的換回紀錄](evidence/card-83/1-test-host-log.png)
+![正式主機的換回紀錄](evidence/card-83/2-game-host-log.png)
+
+- 換回後沒有重複動作。測試用的主機、安全群組和堆疊已刪除。
+- 「全部移除」只用假資料測過，沒有在 AWS 上測。
+- 主機的安全群組被換掉時，`team3-sg-changed` 告警不會響，它只看規則。
 
 ## 重建環境
 
@@ -208,5 +230,5 @@ aws cloudformation deploy --stack-name team3-r3-network --template-file cloudfor
 
 ## 限制
 
-- 安全群組規則會自動還原（#78），封鎖 IP 還是手動。
+- 安全群組規則（#78）和主機掛的安全群組（#83）會自動還原，封鎖 IP 還是手動。
 - NACL 由三個子網路共用，封鎖規則會同時作用在三個子網路。
