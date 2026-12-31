@@ -8,6 +8,27 @@ Resources:
       VersioningConfiguration:
         Status: Enabled              # 開版本控制：檔案被覆蓋或刪除都留得住舊版
 
+  # 攻防日 #87 事故：攻擊者（team1/2/4 的 *AttackRole*）連環刪備份。
+  # 版本控制能救回，但一救就被再刪；這條政策從權限面擋死攻擊角色的刪除。
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy      # 綁在備份桶上的資源型政策
+    Properties:
+      Bucket: !Ref BackupBucket      # 套用到上面那個備份桶
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyAttackRoleDeletes
+            Effect: Deny             # 拒絕刪除（Deny 優先於任何 Allow）
+            Principal: '*'
+            Action:                  # 擋「刪物件」和「刪歷史版本」兩種
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: !Sub arn:aws:s3:::${BackupBucket}/*
+            Condition:
+              StringLike:
+                # 只擋名字含 AttackRole 的角色；我方 luanti-team3-* 不受影響
+                aws:PrincipalArn: '*AttackRole*'
+
 Outputs:
   BackupBucketName:
     Description: 備份桶名稱
