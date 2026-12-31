@@ -207,6 +207,9 @@ aws cloudformation deploy --stack-name team3-r3-sg-heal-host --template-file clo
 | 測試用 | 用 ModifyInstanceAttribute 換掉 | 12/30 23:42:16 | 23:42:20 | 4 秒 |
 | 正式（關機中） | 換成別的 | 12/31 09:09:04 | 09:09:07 | 3 秒 |
 
+![測試主機的換回紀錄](evidence/card-83/1-test-host-log.png)
+![正式主機的換回紀錄](evidence/card-83/2-game-host-log.png)
+
 - 換回後沒有重複動作。測試用的主機、安全群組和堆疊已刪除。
 - 「全部移除」只用假資料測過，沒有在 AWS 上測。
 - 主機的安全群組被換掉時，`team3-sg-changed` 告警不會響，它只看規則。
